@@ -145,9 +145,10 @@ static TB_Node* binop_imm(TB_Function* f, int type, TB_Node* lhs, int64_t imm) {
     return tb_opt_gvn_node(f, op);
 }
 
-static TB_Node* unary_reg(TB_Function* f, int type, TB_DataType dt, TB_Node* src) {
+static TB_Node* unary_reg(TB_Function* f, int type, TB_DataType dt, TB_Node* src, TB_DataType extra_dt) {
     TB_Node* op = tb_alloc_node(f, type, dt, 4, sizeof(X86MemOp));
     set_input(f, op, src, 2);
+    TB_NODE_SET_EXTRA(op, X86MemOp, .extra_dt = extra_dt);
     return tb_opt_gvn_node(f, op);
 }
 
@@ -206,8 +207,8 @@ enum { PHASH_DEFAULT = 0xcc9e2d51 };
 static uint32_t phash_fn(uint32_t h, uint32_t k, uint32_t mod) {
     k = ((k << 15) | (k >> 17))*0x1b873593;
     h = (((h^k) << 13) | ((h^k) >> 19))*5 + 0xe6546b64;
-    // grab the top bits
-    return h >> (32 - mod);
+    // grab the bottom bits
+    return h & (UINT32_MAX >> (32 - mod));
 }
 
 static int phash_bucket_cmp(const void* a, const void* b) {
@@ -297,14 +298,14 @@ static TB_Node* isel_multi_way_branch(Ctx* ctx, TB_Function* f, TB_Node* n) {
     TB_ASSERT(try_for_imm32_2(TB_TYPE_I64, (max - min) + 1, &limit));
 
     TB_ModuleSectionHandle data_sec = tb_module_get_data(f->super.module);
-    double density = ((double)br->succ_count) / ((double) (max - min));
+    double density = ((double)br->succ_count) / ((double) ((max - min) + 1));
     if (density > 0.25f) {
         if (src->dt.type == TB_TAG_I32) {
-            src = unary_reg(f, TB_x86_mov, TB_TYPE_I64, src);
+            src = unary_reg(f, TB_x86_mov, TB_TYPE_I64, src, TB_TYPE_VOID);
         } else if (src->dt.type == TB_TAG_I16) {
-            src = unary_reg(f, TB_x86_movzx16, TB_TYPE_I64, src);
+            src = unary_reg(f, TB_x86_movzx16, TB_TYPE_I64, src, TB_TYPE_I32);
         } else if (src->dt.type == TB_TAG_I8) {
-            src = unary_reg(f, TB_x86_movzx8, TB_TYPE_I64, src);
+            src = unary_reg(f, TB_x86_movzx8, TB_TYPE_I64, src, TB_TYPE_I32);
         }
 
         // normalize range, x' = x - range_start
@@ -344,21 +345,25 @@ static TB_Node* isel_multi_way_branch(Ctx* ctx, TB_Function* f, TB_Node* n) {
         TB_Global* table = tb_global_create(f->super.module, 0, NULL, NULL, TB_LINKAGE_PRIVATE);
         tb_global_set_storage(f->super.module, data_sec, table, limit * sizeof(uint64_t), sizeof(uint64_t), 1 + limit);
 
-        TB_Node* sym = tb_alloc_node(f, TB_SYMBOL, TB_TYPE_PTR, 1, sizeof(TB_NodeSymbol));
+        TB_Node* sym = tb_alloc_node(f, TB_MACH_SYMBOL, TB_TYPE_VOID, 1, sizeof(TB_NodeMachSymbol));
         set_input(f, sym, f->root_node, 0);
-        TB_NODE_SET_EXTRA(sym, TB_NodeSymbol, .sym = &table->super);
+        TB_NODE_SET_EXTRA(sym, TB_NodeMachSymbol, .sym = &table->super);
+
+        TB_Node* lea_sym = tb_alloc_node(f, TB_x86_lea, TB_TYPE_PTR, 3, sizeof(X86MemOp));
+        set_input(f, lea_sym, sym, 2);
+        TB_NODE_SET_EXTRA(lea_sym, X86MemOp, .mode = MODE_LD);
 
         TB_Node* op = tb_alloc_node(f, TB_x86_jmp_MULTI, TB_TYPE_TUPLE, 3, sizeof(X86JmpMulti));
         set_input(f, op, prev_ctrl, 0);
         set_input(f, op, src, 1);
-        set_input(f, op, sym, 2);
+        set_input(f, op, lea_sym, 2);
         TB_NODE_SET_EXTRA(op, X86JmpMulti, .succ_count = br->succ_count, .table = table, .entry_count = limit, .entries = entries);
         return op;
     }
 
     // Perfect hash table construction:
     //   https://stevehanov.ca/blog/?id=119
-    uint64_t shift = 64 - tb_clz64(br->succ_count - 1);
+    uint64_t shift = 64 - tb_clz64((br->succ_count - 1) * 2);
     int count = 0, cap = 1ull << shift;
     TB_ASSERT(cap < UINT32_MAX);
 
@@ -367,7 +372,7 @@ static TB_Node* isel_multi_way_branch(Ctx* ctx, TB_Function* f, TB_Node* n) {
     int* entries   = tb_arena_alloc(&f->arena, cap * sizeof(int));
     uint64_t* keys = tb_arena_alloc(&f->arena, cap * sizeof(uint64_t));
 
-    FOR_N(tries, 0, 32) {
+    FOR_N(tries, 0, 4) {
         // printf("Trying hash=%#"PRIx32"...\n", hash);
         FOR_N(i, 0, cap) {
             entries[i] = 0;
@@ -384,12 +389,14 @@ static TB_Node* isel_multi_way_branch(Ctx* ctx, TB_Function* f, TB_Node* n) {
                     uint32_t h = phash_fn(hash, p->key, shift);
                     if (entries[h]) {
                         good = false;
+
+                        // printf("  %4"PRId64" %4"PRId32" %#"PRIx32" (FAIL)\n", p->key, h, phash_fn(hash, p->key, 32));
                         break;
                     }
 
                     entries[h] = p->index;
                     keys[h]    = p->key;
-                    // printf("  %4"PRId64" %4"PRId32" %#"PRIx32"\n", p->key, h, phash_fn(PHASH_DEFAULT, p->key, 32));
+                    // printf("  %4"PRId64" %4"PRId32" %#"PRIx32"\n", p->key, h, phash_fn(hash, p->key, 32));
                 }
             }
         }
@@ -397,13 +404,13 @@ static TB_Node* isel_multi_way_branch(Ctx* ctx, TB_Function* f, TB_Node* n) {
         if (good) {
             // k = rol(k, 15) * 0x1b873593
             // h = rol(h ^ k, 13) * 5
-            // h = (h + 0xe6546b64) >> (32 - shift)
+            // h = (h + 0xe6546b64) & (UINT32_MAX >> (32 - shift))
             if (src->dt.type < TB_TAG_I32) {
                 // zero extend
-                src = unary_reg(f, src->dt.type == TB_TAG_I16 ? TB_x86_movzx16 : TB_x86_movzx8, TB_TYPE_I32, src);
+                src = unary_reg(f, src->dt.type == TB_TAG_I16 ? TB_x86_movzx16 : TB_x86_movzx8, TB_TYPE_I32, src, TB_TYPE_I32);
             } else if (src->dt.type > TB_TAG_I32) {
                 // truncate
-                src = unary_reg(f, TB_x86_mov, TB_TYPE_I32, src);
+                src = unary_reg(f, TB_x86_mov, TB_TYPE_I32, src, TB_TYPE_VOID);
             }
 
             TB_Node* k = src;
@@ -415,22 +422,25 @@ static TB_Node* isel_multi_way_branch(Ctx* ctx, TB_Function* f, TB_Node* n) {
             h = binop_imm(f, TB_x86_rol,  h, 13);
             h = binop_imm(f, TB_x86_imul, h, 5);
             h = binop_imm(f, TB_x86_add,  h, 0xe6546b64);
-            h = binop_imm(f, TB_x86_shr,  h, 32 - shift);
+            h = binop_imm(f, TB_x86_and,  h, UINT32_MAX >> (32 - shift));
 
             TB_Global* table = tb_global_create(f->super.module, 0, NULL, NULL, TB_LINKAGE_PRIVATE);
             tb_global_set_storage(f->super.module, data_sec, table, cap * sizeof(uint64_t[2]), sizeof(uint64_t), 2 + cap);
 
-            TB_Node* sym = tb_alloc_node(f, TB_SYMBOL, TB_TYPE_PTR, 1, sizeof(TB_NodeSymbol));
+            TB_Node* sym = tb_alloc_node(f, TB_MACH_SYMBOL, TB_TYPE_VOID, 1, sizeof(TB_NodeMachSymbol));
             set_input(f, sym, f->root_node, 0);
-            TB_NODE_SET_EXTRA(sym, TB_NodeSymbol, .sym = &table->super);
-            sym = tb_opt_gvn_node(f, sym);
+            TB_NODE_SET_EXTRA(sym, TB_NodeMachSymbol, .sym = &table->super);
+
+            TB_Node* lea_sym = tb_alloc_node(f, TB_x86_lea, TB_TYPE_PTR, 3, sizeof(X86MemOp));
+            set_input(f, lea_sym, sym, 2);
+            TB_NODE_SET_EXTRA(lea_sym, X86MemOp, .mode = MODE_LD);
 
             // key check
             TB_Node* prev_ctrl = n->inputs[0];
             size_t key_offset = cap * sizeof(uint64_t);
             if (1) {
                 TB_Node* cmp = tb_alloc_node(f, TB_x86_cmp, TB_TYPE_I64, 5, sizeof(X86MemOp));
-                set_input(f, cmp, sym, 2);
+                set_input(f, cmp, lea_sym, 2);
                 set_input(f, cmp, h,   3);
                 set_input(f, cmp, src, 4);
                 TB_NODE_SET_EXTRA(cmp, X86MemOp, .disp = key_offset, .scale = SCALE_X8, .flags = OP_INDEXED, .mode = MODE_LD, .extra_dt = TB_TYPE_I64);
@@ -444,14 +454,16 @@ static TB_Node* isel_multi_way_branch(Ctx* ctx, TB_Function* f, TB_Node* n) {
             TB_Node* op = tb_alloc_node(f, TB_x86_jmp_MULTI, TB_TYPE_TUPLE, 3, sizeof(X86JmpMulti));
             set_input(f, op, prev_ctrl, 0);
             set_input(f, op, h, 1);
-            set_input(f, op, sym, 2);
+            set_input(f, op, lea_sym, 2);
             TB_NODE_SET_EXTRA(op, X86JmpMulti, .succ_count = br->succ_count, .table = table, .entry_count = cap, .entries = entries);
             return op;
         }
 
-        hash = ((uint64_t) hash * 11400714819323198485llu) >> 32llu;
+        hash = phash_fn(hash, tries, 32);
     }
 
+    // TODO(NeGate): implicit maybe some binary search here
+    assert(0 && "TODO");
     return NULL;
 }
 
@@ -2477,10 +2489,10 @@ static void bundle_emit(Ctx* restrict ctx, TB_CGEmitter* e, Bundle* bundle) {
             if (n->inputs[2]->type == TB_MACH_SYMBOL) {
                 TB_Symbol* sym = TB_NODE_GET_EXTRA_T(n->inputs[2], TB_NodeMachSymbol)->sym;
 
-                // CALL rel32
+                // JMP/CALL rel32
                 EMIT1(e, tail ? 0xE9 : 0xE8);
                 EMIT4(e, 0);
-                tb_emit_symbol_patch(e->output, sym, e->count - 4, TB_OBJECT_RELOC_REL32);
+                tb_emit_symbol_patch(e->output, sym, e->count - 4, TB_OBJECT_RELOC_PLT32);
             } else {
                 Val target = op_at(ctx, n->inputs[2]);
                 __(tail ? JMP : CALL, TB_X86_QWORD, &target);

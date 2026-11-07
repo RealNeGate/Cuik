@@ -99,7 +99,6 @@ static bool node_remat(TB_Node* n) {
 }
 
 static RegMask* node_constraint(Ctx* restrict ctx, TB_Node* n, RegMask** ins) {
-
     switch (n->type) {
         ////////////////////////////////
         // UNNECESSARY
@@ -135,7 +134,7 @@ static RegMask* node_constraint(Ctx* restrict ctx, TB_Node* n, RegMask** ins) {
                     TB_ASSERT(i < 3 + 4); //?? A64 ABI says 8 regs, but 4 for now
                     int type = TB_IS_FLOAT_TYPE(n->dt)
                         ? REG_CLASS_FPR
-                        : REG_CLASS_GPR;
+                    : REG_CLASS_GPR;
                     // starts at 3, so i-3
                     return intern_regmask2(ctx, type, false, i - 3);
                 }
@@ -194,7 +193,7 @@ static RegMask* node_constraint(Ctx* restrict ctx, TB_Node* n, RegMask** ins) {
                 FOR_N(i, 0, proto->return_count) {
                     int type = TB_IS_FLOAT_TYPE(n->inputs[3 + i]->dt)
                         ? REG_CLASS_FPR
-                        : REG_CLASS_GPR;
+                    : REG_CLASS_GPR;
 
                     int mask = 1u << ((type == REG_CLASS_GPR ? V0 : 0) + i);
                     ins[3 + i] = intern_regmask(ctx, type, false, mask);
@@ -212,7 +211,7 @@ static RegMask* node_constraint(Ctx* restrict ctx, TB_Node* n, RegMask** ins) {
                         if (saves[j] == 'c' &&
                             // if we're using the frame ptr, it should be treated as "no save"
                             (!use_frame_ptr || cc->fp_class != i || cc->fp_reg != j)
-                        ) {
+                            ) {
                             ins[k++] = intern_regmask(ctx, i, false, 1ull << j);
                         }
                     }
@@ -367,9 +366,9 @@ static RegMask* node_constraint(Ctx* restrict ctx, TB_Node* n, RegMask** ins) {
 
         case TB_SELECT: {
             /* inputs
-                1 condition
-                2 truthy
-                3 falsey
+            1 condition
+            2 truthy
+            3 falsey
             */
             if (TB_IS_INTEGER_TYPE(n->dt)) {
                 if (ins) {

@@ -137,7 +137,9 @@ int count_max_tb_init_objects(InitNode* root_node) {
     int sum = root_node->kids_count;
     for (InitNode* k = root_node->kid; k != NULL; k = k->next) {
         sum += count_max_tb_init_objects(k);
-        if (k->expr && get_root_subexpr(k->expr)->op == EXPR_CONST && get_root_subexpr(k->expr)->const_val.tag == CUIK_CONST_ADDR) {
+        if (k->expr && get_root_subexpr(k->expr)->op == EXPR_CONST &&
+            (get_root_subexpr(k->expr)->const_val.tag == CUIK_CONST_ADDR ||
+             get_root_subexpr(k->expr)->const_val.tag == CUIK_CONST_STR)) {
             sum += 1;
         }
     }

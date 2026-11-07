@@ -939,12 +939,17 @@ function write_node(ids, set, hashes)
         add_line(depth, extras:at(1))
     else
         add_line(depth, "switch (hash) {")
+        local has_cases = false
         for line,list in extras:iter() do
             local cases = ""
             for i=1,#list do
                 cases = cases..string.format("case %d: ", list[i])
             end
             add_line(depth+1, string.format("%s%s break;", cases, line))
+            -- has_cases = true
+        end
+        if has_cases then
+            add_line(depth+1, "default: abort(); return NULL;")
         end
         add_line(depth, "}")
     end
@@ -1036,6 +1041,8 @@ do
 
                 local hash = hashes[inner[j]]
                 keys:put(hash)
+
+                -- print("ENTRY", rep, shape, hash)
             end
 
             local indent = "    "

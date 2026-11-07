@@ -9,7 +9,6 @@ local decls  = {}
 local funcs  = {}
 local shapes = {}
 
-local codec_id = 0
 local codecs = {}
 local MIN_UNIT_WIDTH = 8
 
@@ -214,9 +213,8 @@ local leaf_matchers = {}
 function Matcher()
     local t = { patterns={}, to_accept={}, accept_fn={} }
 
-    function t:accept(pat, accept, fn)
+    function t:accept(pat, accept)
         self.to_accept[pat] = accept
-        self.accept_fn[accept] = fn
         table.insert(self.patterns, pat)
     end
 
@@ -261,10 +259,13 @@ function Matcher()
         if state >= max_len then
             local old_lines = lines
             local leaf_id = #leaf_matchers
+            local leader = q[1]._fn
 
             -- generate submatcher which only worries about the 
-            lines = {"WOAH"}
-
+            lines = {}
+            if leader then
+                leader(leaf_id, q)
+            end
             leaf_matchers[#leaf_matchers + 1] = lines
             lines = old_lines
 
@@ -598,8 +599,8 @@ funcs["bextr"] = function(args)
 
     -- operands are copied with placeholders
     if is_operand(args[1]) then
-        local ch = string.char(65 + codec_id)
-        codec_id = codec_id + 1
+        local ch = string.char(65 + #codecs)
+        codecs[#codecs + 1] = { _ch=ch, _bits=args[1], _dst=args[2], _src=args[3], _len=args[4] }
         return string.rep(ch, args[4])..trailing
     end
 
@@ -804,12 +805,83 @@ function expand_combos(dst, pos, mnemonic, str, pat, shape)
         end
     end
 
+    print("SHAPE", mnemonic, inspect(shape))
+
+    local function lvalue_from(bits)
+        if bits._tag == "OPERAND" then
+            return string.format("ctx->operands[%d]", bits._val)
+        elseif bits._tag == "GET" then
+            return lvalue_from(bits._base).."."..bits._val
+        end
+
+        return {}
+    end
+
+    function base_type(x)
+        while type(x) == "table" and x._tag == "GET" do
+            x = x._base
+        end
+        return type(x) == "table" and x._type
+    end
+
+    -- Write a leaf node
+    local function encode_leaf(id, q)
+        local codecs = q[1]._codecs
+
+        -- unpack the operands
+        lines[#lines + 1] = string.format("static int DEC_leaf_%d(DEC_Ctx* ctx) {", id)
+
+        local reads = {}
+        local shufs = {}
+        local operands = {}
+        for i,v in ipairs(codecs) do
+            local unit_off = math.floor(v._dst / MIN_UNIT_WIDTH) 
+            local unit_str = reads[unit_off]
+            if not unit_str then
+                unit_str = string.format("u_%d", unit_off)
+
+                reads[unit_off] = unit_str
+                lines[#lines + 1] = string.format("    uint64_t %s = DEC_peek(%d);", unit_str, unit_off)
+            end
+
+            lines[#lines + 1] = string.format("    uint64_t %s = BEXTR(%s, %d, %d);", v._ch, unit_str, v._dst, v._len)
+
+            -- Compute operand writes, start by finding the base type
+            local base = v._bits
+            while base._tag == "GET" do base = base._base end
+
+            if base._tag == "OPERAND" then
+                if not operands[base._val] then
+                    operands[base._val] = true
+
+                    print(inspect(base._type))
+
+                    shufs[#shufs + 1] = ""
+                    shufs[#shufs + 1] = string.format("    ctx->operands[%s].tag = DEC_%s;", base._val, base._type)
+                end
+            end
+    
+            local bits = lvalue_from(v._bits)
+            shufs[#shufs + 1] = string.format("    %s = %s;", bits, v._ch)
+        end
+
+        if shufs[1] ~= "" then
+            lines[#lines + 1] = ""
+        end
+
+        for i,v in ipairs(shufs) do
+            lines[#lines + 1] = v
+        end
+
+        lines[#lines + 1] = "}"
+    end
+
     -- Split pattern by the sub-stages, currently we only support one
     -- sub-stage but the math works out for whatever number we really
     -- desire i'm just lazy for now.
     local accept_key = compute_sub_shape_key(dst, 1)
     print(inspect(dst), accept_key)
-    first_matcher:accept({ mnemonic, str, dst, shape }, accept_key)
+    first_matcher:accept({ mnemonic, str, dst, shape, _fn=encode_leaf, _codecs=codecs }, accept_key)
 end
 
 function def_operand(n)
@@ -899,7 +971,6 @@ function expand_shape(name, mnemonic, n, globals)
                 end
             end
 
-            codec_id = 0
             codecs = {}
 
             local pat = eval(n[i], 3)
@@ -1072,12 +1143,18 @@ function KnownBits(N)
     return t
 end
 
-if true then
+leaf_matchers[#leaf_matchers + 1] = lines
+
+if false then
 local f = io.open("test.c", "w")
-f:write(table.concat(lines, "\n"))
+for i,v in ipairs(leaf_matchers) do
+    f:write(table.concat(v, "\n"))
+end
 f:close()
 else
-print(table.concat(lines, "\n"))
+for i,v in ipairs(leaf_matchers) do
+    print(table.concat(v, "\n"))
+end
 end
 
 

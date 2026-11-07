@@ -221,7 +221,7 @@ TB_ExportBuffer tb_elf64obj_write_output(TB_Module* m, TB_Arena* dst_arena, cons
 
                 TB_ELF_RelocType type;
                 switch (p->type) {
-                    case TB_OBJECT_RELOC_REL32: type = TB_ELF_X86_64_PLT32; break;
+                    case TB_OBJECT_RELOC_REL32: type = TB_ELF_X86_64_PC32;  break;
                     case TB_OBJECT_RELOC_PLT32: type = TB_ELF_X86_64_PLT32; break;
                     default: tb_todo();
                 }

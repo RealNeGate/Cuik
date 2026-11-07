@@ -1000,7 +1000,7 @@ void tb__insert_splits(Ctx* ctx, RABase* ra, SplitDecision* splits, size_t num_s
 
             // remap inputs, insert reloads
             if (nl_table_get(&splitter.uses_spill, n)) {
-                FOR_N(k, 0, n->input_count) {
+                FOR_N(k, 1, n->input_count) {
                     TB_Node* in = n->inputs[k];
                     if (in == NULL) { continue; }
                     int spill = spill_map_get2(&splitter.spill_map, in);
