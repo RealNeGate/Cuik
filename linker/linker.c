@@ -316,6 +316,9 @@ static void bcache_issue_raw_read2(TB_Linker* l, BCache_File* file, uint32_t fir
                 while (fresh) {
                     size_t j = __builtin_ffsll(fresh) - 1;
                     size_t width = fresh == UINT64_MAX ? 64 : __builtin_ffsll(~(fresh >> j)) - 1;
+                    if (width > 16) {
+                        width = 16;
+                    }
 
                     uint64_t block = i*64 + j;
                     uint64_t group_mask = UINT64_MAX >> (64 - width);
@@ -442,7 +445,7 @@ static bool bcache_job_notify(TB_Linker* l, BCache_Job* job, size_t row_i, size_
             void* args[2] = { l, job };
             if (io_thread) {
                 uint64_t read_end = cuik_time_in_nanos();
-                if (job->read_start) {
+                if (0 && job->read_start) {
                     char str[32];
                     snprintf(str, 32, "read%d", delta);
 
@@ -1404,7 +1407,7 @@ void tb_linker_lazy_resolve(TB_Linker* l, TB_LinkerSymbol* sym) {
         return;
     }
 
-    #if 0
+    #if 1
     log_info("Load object file at %d:%zu (for %.*s)", lib->header.file->fd, offset, (int) sym->name.length, sym->name.data);
     tb_linker_issue_prefetch(obj->linker, obj);
     #endif
@@ -1864,7 +1867,7 @@ enum {
 
 enum {
     MARK_STACK_MAX = 7
-};
+    };
 
 typedef struct {
     TB_LinkerSectionPiece* p;

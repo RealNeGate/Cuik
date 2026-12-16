@@ -297,7 +297,9 @@ static void process_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj
             // insert into global symbol table
             if (s != NULL && sym->type != TB_OBJECT_SYMBOL_STATIC) {
                 assert((s->flags & TB_LINKER_SYMBOL_COMDAT) == 0);
+                // cuikperf_region_start("S", NULL);
                 s = tb_linker_symbol_insert(l, s, true);
+                // cuikperf_region_end();
             }
 
             skip:;

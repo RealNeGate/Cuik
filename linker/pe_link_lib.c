@@ -264,7 +264,7 @@ static bool step_lib_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj, T
                 tb_linker_job_submit_N(l, lazy_import_task, 3, args);
             }
 
-            printf("THROUGHPUT %.3f ns/op | %.3f clk/op | %d\n", cuik_special_time(lib->total_time) / (double) lib->symbol_count, lib->total_time / (double) lib->symbol_count, lib->symbol_count);
+            // printf("THROUGHPUT %.3f ns/op | %.3f clk/op | %d\n", cuik_special_time(lib->total_time) / (double) lib->symbol_count, lib->total_time / (double) lib->symbol_count, lib->symbol_count);
             cuikperf_region_end();
             return true;
         }

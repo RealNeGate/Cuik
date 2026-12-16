@@ -198,7 +198,7 @@ int run_link(int argc, const char** argv) {
             log_debug("Process CLI /defaultlibs");
 
             dyn_array_for(i, link_default_libs) {
-                log_debug("DEFAUTLIB: %s", link_default_libs[i]);
+                log_info("DEFAUTLIB: %s", link_default_libs[i]);
 
                 size_t path_len = strlen(link_default_libs[i]);
                 if ((path_len >= 4 && strcmp(link_default_libs[i] + path_len - 4, ".lib") == 0)) {

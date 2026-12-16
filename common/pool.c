@@ -300,11 +300,11 @@ int _tpool_io_worker(void *ptr) {
 
         struct __kernel_timespec ts;
         ts.tv_sec  = 0;
-        ts.tv_nsec = 200000;
+        ts.tv_nsec = 100000;
 
         // consume and process all the I/O completion responses
         struct io_uring_cqe* cqe;
-        int ret = io_uring_wait_cqes(ring, &cqe, 8, &ts, NULL);
+        int ret = io_uring_wait_cqes(ring, &cqe, 64, &ts, NULL);
         if (ret == -4) {
             continue;
         } else if (ret == -ETIME && cqe == NULL) {
@@ -350,7 +350,9 @@ int _tpool_io_worker(void *ptr) {
             current_thread->used_entries[req_i / 64] &= ~(1ull << (req_i % 64));
             stats_requested_size += req.size, stats_requests += 1;
 
-            int res = mprotect(req.data, req.size, PROT_READ);
+            // cuikperf_region_start("mprotect", NULL);
+            // int res = mprotect(req.data, req.size, PROT_READ);
+            // cuikperf_region_end();
 
             // I/O response
             req.do_work(pool, &req);
@@ -455,7 +457,7 @@ static void try_submit_io(TPool* pool, TPool_Thread* thread, bool force) {
             force = true;
         }
 
-        if ((elapsed > 500000 || force) && thread->curr_submit_i != thread->last_submit_i) {
+        if ((elapsed > 10000 || force) && thread->curr_submit_i != thread->last_submit_i) {
             // printf("FORCE? %d\n", force);
             cuikperf_region_start("uring_submit", NULL);
             io_uring_submit(&thread->io_ring);
