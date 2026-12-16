@@ -281,6 +281,9 @@ CUIK_API bool cuik_parse_driver_args(Cuik_DriverArgs* comp_args, int argc, const
             fprintf(stderr, "\x1b[31merror\x1b[0m: could not find match for %s\n", first);
             fprintf(stderr, "did you mean: '-version'?\n");
             continue;
+        } else if (first[0] == '-' && (first[1] == 'W' || first[1] == 'f')) {
+            fprintf(stderr, "warning: ignoring %s\n", first);
+            continue;
         } else if (strcmp("-h", first) == 0 || strcmp("--help", first) == 0) {
             print_help();
             continue;
