@@ -15,7 +15,8 @@
 #include <stdatomic.h>
 // #include "xxhash.h"
 
-static int histo[1000];
+static int histo1[1000];
+static int histo2[1000];
 
 #define JOB_READ(next, offset, size, buffer) if (job->state = (next), !tb_linker_job_read_FAST(l, job, offset, size, (void**) buffer)) { return false; }
 
@@ -86,9 +87,12 @@ static bool namehs_cmp(const void* a, const void* b) {
 
 static uint32_t symhs_hash(const void* a) {
     const TB_Slice* sym = a;
-    return xxh_64(sym->data, sym->length, 0);
-    // histo[sym->length > 1000 ? 1000 : sym->length] += 1;
-    // return tb__murmur3_32(sym->data, sym->length);
+    // histo1[sym->length > 999 ? 999 : sym->length] += 1;
+    // cuikperf_region_start("h", NULL);
+    // uint32_t h = tb__murmur3_32(sym->data, sym->length);
+    uint64_t h = xxh_64(sym->data, sym->length, 0);
+    // cuikperf_region_end();
+    return h;
 }
 
 static bool symhs_cmp(const void* a, const void* b) {
@@ -219,16 +223,6 @@ void tb_linker_free_mem(void* ptr, size_t size) {
     }
 }
 
-static void* bcache_hash_key(int fd, uint64_t offset) {
-    assert(offset < UINT32_MAX);
-    return (void*) (((uint64_t) fd << 32ull) | offset);
-}
-
-static bool block_range_overlaps(size_t offset, size_t size, size_t pos, size_t size2) {
-    TB_ASSERT((pos & FILE_BLOCK_SIZE - 1) == 0);
-    return pos <= offset + size - 1 && offset <= pos + size2 - 1;
-}
-
 static uint32_t bcache_snoop_hash(BCache_File* file, uint32_t row_i) {
     uint32_t h = 0;
     h = tb__murmur3_mix(h, file->fd);
@@ -275,8 +269,10 @@ static void bcache_block_response(TPool* pool, TPool_ReadReq* req) {
     uint64_t mask = group_mask << (block % 64);
     size_t row_i  = block / 64;
 
+    assert(row_i < file->row_count);
     uint64_t commit = atomic_fetch_or(&file->rows[row_i].commit, mask) | mask;
-    // printf("  COMP %d:[%08lx %08lx]\n", file->fd, offset, offset + req->size - 1);
+    size_t width = req->size / FILE_BLOCK_SIZE;
+    // printf("  COMP %d:[%8ld %8ld]\n", file->fd, block, block + width - 1);
 
     // notify all snoopers
     uint32_t first = bcache_snoop_hash(file, row_i) & -BCACHE_MAX_PROBES;
@@ -284,7 +280,6 @@ static void bcache_block_response(TPool* pool, TPool_ReadReq* req) {
         assert(first + i < BCACHE_MAX_SNOOPERS);
         BCache_Job* k = l->bcache.entries[first + i];
         if (k != NULL && k->file == file) {
-            bcache_job_lock(k);
             bcache_job_notify(l, k, row_i, first + i, true);
         }
     }
@@ -293,7 +288,7 @@ static void bcache_block_response(TPool* pool, TPool_ReadReq* req) {
     tb_linker_job_done(l);
 }
 
-static void bcache_issue_raw_read2(TB_Linker* l, BCache_File* file, uint32_t first_block, uint32_t last_block) {
+static void bcache_issue_raw_read2(TB_Linker* l, BCache_File* file, uint32_t first_block, uint32_t last_block, bool prefetch) {
     size_t first_word = first_block / 64;
     size_t last_word  = (last_block + 63) / 64;
     assert(first_word < last_word);
@@ -316,8 +311,8 @@ static void bcache_issue_raw_read2(TB_Linker* l, BCache_File* file, uint32_t fir
                 while (fresh) {
                     size_t j = __builtin_ffsll(fresh) - 1;
                     size_t width = fresh == UINT64_MAX ? 64 : __builtin_ffsll(~(fresh >> j)) - 1;
-                    if (width > 16) {
-                        width = 16;
+                    if (width > 8) {
+                        width = 8;
                     }
 
                     uint64_t block = i*64 + j;
@@ -329,15 +324,16 @@ static void bcache_issue_raw_read2(TB_Linker* l, BCache_File* file, uint32_t fir
 
                     size_t offset = block*FILE_BLOCK_SIZE;
                     uint8_t* buf = &file->raw_map[block*FILE_BLOCK_SIZE];
-                    // printf("  READ %d:[%08lx %08lx]\n", file->fd, offset, offset + width*FILE_BLOCK_SIZE - 1);
+                    // printf("  READ %d:[%8lu %8lu] (%zu)\n", file->fd, block, block + width - 1, width);
 
                     l->jobs.count += 1;
-                    tpool_io_read(l->jobs.pool, file->fd, offset, width*FILE_BLOCK_SIZE, buf, bcache_block_response, l, file, NULL);
+                    tpool_io_read(l->jobs.pool, file->fd, offset, width*FILE_BLOCK_SIZE, buf, bcache_block_response, l, file, NULL, true);
                 }
                 break;
             }
         }
     }
+    tpool_io_read_flush(l->jobs.pool);
 }
 
 static int bcache_issue_raw_read(TB_Linker* l, BCache_Job* job, uint32_t first_block, uint32_t last_block) {
@@ -375,7 +371,7 @@ static int bcache_issue_raw_read(TB_Linker* l, BCache_Job* job, uint32_t first_b
 
     done:
     assert(slot >= 0);
-    bcache_issue_raw_read2(l, file, base + bits_lo, base + bits_hi);
+    bcache_issue_raw_read2(l, file, base + bits_lo, base + bits_hi, false);
     return slot;
 }
 
@@ -395,7 +391,6 @@ static void bcache_notify_forward(TPool* pool, void** args) {
 
     uint32_t head = job->wait.head;
     uint32_t tail = job->wait.tail;
-
     size_t snoop_slot = bcache_issue_raw_read(l, job, head, tail);
     if (bcache_job_notify(l, job, head / 64, snoop_slot, false)) {
         if (job->fn(l, job, job->arg)) {
@@ -407,6 +402,10 @@ static void bcache_notify_forward(TPool* pool, void** args) {
 // must be called with the job lock already held
 static bool bcache_job_notify(TB_Linker* l, BCache_Job* job, size_t row_i, size_t snoop_slot, bool io_thread) {
     for (;;) {
+        // We'll either exit due to a row mismatch or because
+        // we aren't responsible for row update here (someone
+        // beat us to it).
+        bcache_job_lock(job);
         if (job->wait.snoop_row != row_i) {
             bcache_job_unlock(job);
             return false;
@@ -417,11 +416,9 @@ static bool bcache_job_notify(TB_Linker* l, BCache_Job* job, size_t row_i, size_
         uint64_t curr   = file->rows[job->wait.snoop_row].commit;
         uint64_t target = job->wait.row_target;
 
-        // Reset row_target when we match, if we lose the CAS then
-        // someone else must've done the same thing.
         if (target == 0 || (curr & target) != target) {
-            bcache_job_unlock(job);
             // track_c += !io_thread;
+            bcache_job_unlock(job);
             return false;
         }
 
@@ -436,6 +433,7 @@ static bool bcache_job_notify(TB_Linker* l, BCache_Job* job, size_t row_i, size_
         assert(snoop_slot < BCACHE_MAX_SNOOPERS);
         assert(l->bcache.entries[snoop_slot] == job);
         l->bcache.entries[snoop_slot] = NULL;
+        bcache_job_unlock(job);
 
         if (head == tail) {
             // We've completed the read request, resume
@@ -455,12 +453,10 @@ static bool bcache_job_notify(TB_Linker* l, BCache_Job* job, size_t row_i, size_
 
                 tpool_io_forward(l->jobs.pool, false, bcache_job_forward, 2, args);
             }
-            bcache_job_unlock(job);
             return true;
         } else {
             // The I/O response cannot directly produce IO requests, we'll forward
-            // to a worker which can as a high prio task. The notify task will own
-            // the lock.
+            // to a worker which can as a high prio task.
             if (io_thread) {
                 void* args[2] = { l, job };
                 tpool_io_forward(l->jobs.pool, false, bcache_notify_forward, 2, args);
@@ -489,7 +485,17 @@ bool tb_linker_input_fn(TB_Linker* l, BCache_Job* job, void* arg) {
     }
 
     TB_Slice name = tb_linker_get_base_name(obj->name);
+
+    #if 0
+    char foo[256];
+    int n = snprintf(foo, 256, "step: %.*s", (int) name.length, name.data);
+    foo[255] = 0;
+
+    cuikperf_region_start(foo, NULL);
+    #else
     cuikperf_region_start2("step", name.length, (const char*) name.data);
+    #endif
+
     log_debug("Step '%.*s' (%#"PRIx64")", (int) name.length, (const char*) name.data, obj->offset);
 
     TB_Slice content = { &obj->file->raw_map[obj->offset + obj->skip_header], PREFETCH_BLOCK_SIZE - obj->skip_header };
@@ -520,7 +526,7 @@ void tb_linker_job_prefetch(TB_Linker* l, BCache_File* file, size_t offset, size
     assert(first_block < last_block);
     assert(last_block <= file->block_count);
 
-    bcache_issue_raw_read2(l, file, first_block, last_block);
+    bcache_issue_raw_read2(l, file, first_block, last_block, false);
     cuikperf_region_end();
 }
 
@@ -557,6 +563,9 @@ bool tb_linker_job_is_cached(TB_Linker* l, BCache_File* file, size_t offset, siz
 
     return ready;
 }
+
+static size_t smin(size_t a, size_t b) { return a < b ? a : b; }
+static size_t smax(size_t a, size_t b) { return a > b ? a : b; }
 
 bool tb_linker_job_read_FAST(TB_Linker* l, BCache_Job* job, size_t offset, size_t size, void** buffer) {
     BCache_File* file = job->file;
@@ -596,39 +605,63 @@ bool tb_linker_job_read_FAST(TB_Linker* l, BCache_Job* job, size_t offset, size_
 
     // printf("  TOCH %d [%zu %zu | %zu %zu]\n", ready, job->last_read_end, job->last_read_end + job->readahead_dist, first_block, first_miss);
 
+    #if 1
+    // If we touch within the windows, we're going sequential
+    size_t readahead_base = job->last_read_end;
+    size_t readahead_end  = job->readahead_index;
+
+    size_t i1 = smax(readahead_base, first_block);
+    size_t i2 = smin(readahead_end,  last_block);
+
+    // Readahead logic, this works by just issuing loads to file blocks we think
+    // we'll be accessing soon.
+    if (job->last_read_file == job->file && i1 <= i2) {
+        // We're hitting sequential reads
+        job->last_read_end = last_block;
+
+        // When do we prefetch
+        if (last_block >= job->lookahead_index) {
+            job->readahead_dist *= 2;
+            if (job->readahead_dist > LINKER_MAX_READAHEAD) {
+                job->readahead_dist = LINKER_MAX_READAHEAD;
+            }
+
+            size_t prefetch_start = job->readahead_index;
+            if (prefetch_start < last_block) {
+                prefetch_start = last_block + 1;
+            }
+
+            size_t prefetch_end = prefetch_start + job->readahead_dist;
+            if (prefetch_end > file->block_count) {
+                prefetch_end = file->block_count;
+            }
+
+            if (prefetch_start < prefetch_end) {
+                cuikperf_region_start("prefetch", NULL);
+                // printf("PREFETCH [%zu %zu] %zu [%zu %zu] (%zu)\n", first_block, last_block, first_miss, prefetch_start, prefetch_end, prefetch_end - prefetch_start);
+                bcache_issue_raw_read2(l, file, prefetch_start, prefetch_end, true);
+                cuikperf_region_end();
+            }
+
+            // Update readahead window
+            job->readahead_index = prefetch_end;
+            job->lookahead_index = prefetch_start + (job->readahead_dist / 2);
+            // printf("WINDOW: %zu %zu\n", job->lookahead_index, job->readahead_index);
+        }
+    } else {
+        // printf("MISS!!!\n");
+        job->readahead_dist = 1;
+        job->last_read_file = job->file;
+        job->last_read_end = last_block;
+        job->lookahead_index = last_block;
+        job->readahead_index = last_block + 1;
+    }
+    #endif
+
+    // printf("%s %zu %zu %zu %zu\n", ready ? "HIT " : "MISS", first_block, first_miss, last_block, first_miss - first_block);
     if (ready) {
         return true;
     }
-
-    #if 1
-    // Readahead logic, this works by just issuing loads to file blocks we think
-    // we'll be accessing soon.
-    if (job->last_read_file == job->file &&
-        job->last_read_end + job->readahead_dist >= first_block &&
-        job->last_read_end <= first_miss) {
-        // sequential read
-        job->readahead_dist *= 2;
-        if (job->readahead_dist > 128) {
-            job->readahead_dist = 128;
-        }
-        job->last_read_end = last_block;
-
-        // printf("  PREF %d:[%08lx %08lx]\n", file->fd, last_block*FILE_BLOCK_SIZE, last_block*FILE_BLOCK_SIZE + job->readahead_dist*FILE_BLOCK_SIZE - 1);
-        // printf("  PREF %d:%zu\n\n", file->fd, job->readahead_dist*FILE_BLOCK_SIZE);
-
-        size_t prefetch_end = last_block + job->readahead_dist;
-        if (prefetch_end <= file->block_count) {
-            cuikperf_region_start("prefetch", NULL);
-            bcache_issue_raw_read2(l, file, last_block, prefetch_end);
-            cuikperf_region_end();
-        }
-    } else {
-        job->readahead_dist = 1;
-        job->last_read_file = job->file;
-        job->last_read_start = first_miss;
-        job->last_read_end = last_block;
-    }
-    #endif
 
     cuikperf_region_start("read req", NULL);
 
@@ -638,7 +671,6 @@ bool tb_linker_job_read_FAST(TB_Linker* l, BCache_Job* job, size_t offset, size_
     job->wait.tail = last_block;
     job->read_start = cuik_time_in_nanos();
 
-    bcache_job_lock(job);
     int slot = bcache_issue_raw_read(l, job, first_miss, last_block);
 
     // If there's in-progress writes to blocks we care about then just snooping
@@ -738,7 +770,8 @@ TB_Linker* tb_linker_create(TB_ExecutableType exe, TB_Arch arch, TPool* tp) {
     }
 
     CUIK_TIMED_BLOCK("Alloc tables") {
-        l->symbols  = nbhm_alloc(32768);
+        l->symbols  = nbhm_alloc(1000000);
+        // l->symbols  = nbhm_alloc(32768);
         l->sections = nbhs_alloc(16);
         l->imports  = nbhs_alloc(256);
         l->libs     = nbhs_alloc(32);
@@ -792,6 +825,7 @@ static bool is_symbol_defined(TB_LinkerSymbol* sym) {
 }
 
 void tb_linker_print_map(TB_Linker* l) {
+    #if 1
     printf(" Start         Length     Name                   Class\n");
     dyn_array_for(i, l->sections_arr) {
         TB_LinkerSection* s = l->sections_arr[i];
@@ -840,6 +874,16 @@ void tb_linker_print_map(TB_Linker* l) {
         printf("\n");
     }
     dyn_array_destroy(symbols);
+    #else
+    size_t cnt = 0;
+    NBHM_FOR(e, &l->symbols) {
+        TB_LinkerSymbol* sym = tb_linker_root_symbol(l, e.v);
+        cnt++;
+
+        // printf("  %d %.*s\n", sym->tag, (int) sym->name.length, sym->name.data);
+    }
+    printf("\n COUNT: %zu\n", cnt);
+    #endif
 }
 
 bool tb__linker_is_library_new(TB_Linker* l, const char* file_name) {
@@ -888,6 +932,7 @@ static BCache_File* bcache_open(int fd, size_t size) {
     file->block_count = blocks;
     file->row_count = word_count;
     file->raw_map = cuik__valloc(word_count * 64 * FILE_BLOCK_SIZE);
+    memset(file->rows, 0, word_count*sizeof(BCache_Row));
     assert(file->raw_map);
 
     // file->raw_map = mmap(NULL, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -1078,6 +1123,10 @@ void tb_linker_complete_appends(TB_Linker* l) {
         mtx_unlock(&l->lock);
     } while (repeat);
     cuikperf_region_end();
+
+    /*FOR_N(i, 0, 1000) {
+    printf("%zu;%d;%d\n", i, histo1[i], histo2[i]);
+    }*/
 }
 
 void tb_linker_destroy(TB_Linker* l) {
@@ -1225,6 +1274,7 @@ TB_LinkerSection* tb_linker_find_or_create_section(TB_Linker* l, size_t name_len
 }
 
 TB_LinkerSectionPiece* tb_linker_append_piece(TB_LinkerSection* section, int kind, size_t size, TB_LinkerObject* obj) {
+    cuikperf_region_start("L", NULL);
     TB_LinkerSectionPiece* piece = tb_linker_moar_mem(sizeof(TB_LinkerSectionPiece));
     *piece = (TB_LinkerSectionPiece){
         .kind   = kind,
@@ -1232,6 +1282,8 @@ TB_LinkerSectionPiece* tb_linker_append_piece(TB_LinkerSection* section, int kin
         .obj    = obj,
         .size   = size,
     };
+    cuikperf_region_end();
+
     atomic_fetch_add(&section->piece_count, 1);
 
     // normal LL insert
@@ -1316,18 +1368,32 @@ static const char* tag_name(int tag) {
         case TB_LINKER_SYMBOL_LAZY: return "lazy";
         case TB_LINKER_SYMBOL_IMPORT: return "import";
         case TB_LINKER_SYMBOL_TB: return "tb";
+        case TB_LINKER_SYMBOL_THUNK: return "thunk";
+        case TB_LINKER_SYMBOL_ABSOLUTE: return "absolute";
+        case TB_LINKER_SYMBOL_IMAGEBASE: return "imagebase";
         default: return "???";
     }
 }
 
 // returns true if A > B
 static bool tb_linker_symbol_merge(TB_Linker* l, TB_LinkerSymbol* a, TB_LinkerSymbol* b) {
-    if (a->tag == TB_LINKER_SYMBOL_IMPORT && b->tag == TB_LINKER_SYMBOL_IMPORT) {
-        // pick the smaller ordinal
-        return a->import.ordinal < b->import.ordinal;
-    } else if (a->tag == TB_LINKER_SYMBOL_LAZY && b->tag == TB_LINKER_SYMBOL_LAZY) {
+    // if (a->tag == TB_LINKER_SYMBOL_LAZY && b->tag == TB_LINKER_SYMBOL_LAZY) {
+    if (0) {
+        printf("M %s %s ", tag_name(a->tag), tag_name(b->tag));
+        /* print_name(a->name);
+        printf(" ");
+        print_name(a->lazy.lib->header.name);
+        printf(", ");
+        print_name(b->lazy.lib->header.name); */
+        printf("\n");
+    }
+
+    if (a->tag == TB_LINKER_SYMBOL_LAZY && b->tag == TB_LINKER_SYMBOL_LAZY) {
         // just take the earlier symbol, this might count as a duplicate sym error ngl
         return false;
+    } else if (a->tag == TB_LINKER_SYMBOL_IMPORT && b->tag == TB_LINKER_SYMBOL_IMPORT) {
+        // pick the smaller ordinal
+        return a->import.ordinal < b->import.ordinal;
     } else if (a->tag == TB_LINKER_SYMBOL_LAZY || b->tag == TB_LINKER_SYMBOL_LAZY) {
         // if one side is defined, we'll use that.
         //
@@ -1385,13 +1451,12 @@ static bool tb_linker_symbol_merge(TB_Linker* l, TB_LinkerSymbol* a, TB_LinkerSy
 }
 
 void tb_linker_lazy_resolve(TB_Linker* l, TB_LinkerSymbol* sym) {
-    cuikperf_region_start("lazy resolve", NULL);
     TB_LinkerArchive* lib = sym->lazy.lib;
     uint32_t offset = sym->lazy.offset;
 
     // create object file, we don't know the name
     // of it just yet but that'll be filled in soon.
-    TB_LinkerObject* obj = tb_arena_alloc(&linker_perm_arena, sizeof(TB_LinkerObject));
+    TB_LinkerObject* obj = tb_linker_moar_mem(sizeof(TB_LinkerObject));
     *obj = (TB_LinkerObject){
         .linker = l,
         .time   = lib->header.time + offset,
@@ -1402,10 +1467,12 @@ void tb_linker_lazy_resolve(TB_Linker* l, TB_LinkerSymbol* sym) {
 
     TB_LinkerObject* k = objhs_intern(&l->objects, obj);
     if (k != obj) {
-        tb_arena_free(&linker_perm_arena, k, sizeof(TB_LinkerObject));
-        cuikperf_region_end();
+        tb_linker_free_mem(k, sizeof(TB_LinkerObject));
+        // cuikperf_region_end();
         return;
     }
+
+    cuikperf_region_start("lazy resolve", NULL);
 
     #if 1
     log_info("Load object file at %d:%zu (for %.*s)", lib->header.file->fd, offset, (int) sym->name.length, sym->name.data);
@@ -1451,10 +1518,10 @@ TB_LinkerSymbol* tb_linker_symbol_insert(TB_Linker* l, TB_LinkerSymbol* new_sym,
     }
     #endif
 
-    // cuikperf_region_start("TX", NULL);
     TB_LinkerSymbol* old;
     NBHM_Tx tx = symhs_tx_begin(&l->symbols, new_sym, false);
     do {
+
         // if the merge is false, meaning our new symbol is
         // ordered before the current one, we don't need to
         // commit anything.
@@ -1476,11 +1543,10 @@ TB_LinkerSymbol* tb_linker_symbol_insert(TB_Linker* l, TB_LinkerSymbol* new_sym,
         }
     } while (!symhs_tx_commit(&tx, new_sym));
     symhs_tx_end(&l->symbols);
-    // cuikperf_region_end();
 
     // I think all calls have the "owned" as true? check that out later and maybe
     // decide we don't need it
-    if (owned && tx.k != sym && old == sym) {
+    if (owned && tx.k != new_sym && sym != new_sym) {
         tb_linker_free_mem(new_sym, sizeof(TB_LinkerSymbol));
     }
     return sym;

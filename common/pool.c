@@ -57,12 +57,14 @@ typedef ptrdiff_t ssize_t;
 #define __debugbreak() __builtin_debugtrap()
 
 enum {
-    POOL_IO_DEPTH = 512,
+    POOL_IO_DEPTH = 1024,
 };
 
 TPool_Thread_Local bool tpool_is_pool_thread = false;
 TPool_Thread_Local bool tpool_is_io_thread = false;
 TPool_Thread_Local int tpool_current_thread_idx = -1;
+
+// static int histo[512];
 
 #define GRAB_SUCCESS 0
 #define GRAB_EMPTY   1
@@ -300,11 +302,11 @@ int _tpool_io_worker(void *ptr) {
 
         struct __kernel_timespec ts;
         ts.tv_sec  = 0;
-        ts.tv_nsec = 100000;
+        ts.tv_nsec = 1000000;
 
         // consume and process all the I/O completion responses
         struct io_uring_cqe* cqe;
-        int ret = io_uring_wait_cqes(ring, &cqe, 64, &ts, NULL);
+        int ret = io_uring_wait_cqes(ring, &cqe, 8, &ts, NULL);
         if (ret == -4) {
             continue;
         } else if (ret == -ETIME && cqe == NULL) {
@@ -350,9 +352,10 @@ int _tpool_io_worker(void *ptr) {
             current_thread->used_entries[req_i / 64] &= ~(1ull << (req_i % 64));
             stats_requested_size += req.size, stats_requests += 1;
 
-            // cuikperf_region_start("mprotect", NULL);
-            // int res = mprotect(req.data, req.size, PROT_READ);
-            // cuikperf_region_end();
+            /* cuikperf_region_start("madvise", NULL);
+            madvise(req.data, req.size, MADV_POPULATE_READ);
+            int res = mprotect(req.data, req.size, PROT_READ);
+            cuikperf_region_end(); */
 
             // I/O response
             req.do_work(pool, &req);
@@ -427,7 +430,7 @@ int _tpool_io_worker(void *ptr) {
         #endif
     }
     done:
-    printf("STATS %.3f MiB | %zu\n", stats_requested_size / (1024.0f * 1024.0f), stats_requests);
+    // printf("STATS %.3f MiB | %zu\n", stats_requested_size / (1024.0f * 1024.0f), stats_requests);
     cuikperf_region_end();
     cuikperf_thread_stop();
     return 0;
@@ -453,13 +456,45 @@ static void try_submit_io(TPool* pool, TPool_Thread* thread, bool force) {
         uint64_t t = cuik_time_in_nanos();
         uint64_t elapsed = t - thread->last_submit_t;
 
-        if ((thread->curr_submit_i - thread->last_submit_i) > (POOL_IO_DEPTH * 3) / 4) {
+        int z = thread->curr_submit_i - thread->last_submit_i;
+        if (z > (POOL_IO_DEPTH * 2) / 3) {
             force = true;
         }
 
-        if ((elapsed > 10000 || force) && thread->curr_submit_i != thread->last_submit_i) {
-            // printf("FORCE? %d\n", force);
+        if ((elapsed > 100000 || force) && thread->curr_submit_i != thread->last_submit_i) {
+            // printf("FORCE? %ld %ld %ld\n", elapsed, t, thread->last_submit_t);
             cuikperf_region_start("uring_submit", NULL);
+
+            // assert(z < 512);
+            // histo[z] += 1;
+
+            io_uring_submit(&thread->io_ring);
+            thread->last_submit_t = t;
+            thread->last_submit_i = thread->curr_submit_i;
+            // printf("SUBMIT!!!\n");
+            cuikperf_region_end();
+        }
+    }
+    #endif
+}
+
+void tpool_io_sync(TPool* pool) {
+    assert(tpool_is_pool_thread);
+    TPool_Thread* thread = &pool->threads[tpool_current_thread_idx];
+
+    #if CUIK_USE_URING
+    if (thread->has_pair) {
+        uint64_t t = cuik_time_in_nanos();
+        uint64_t elapsed = t - thread->last_submit_t;
+        int z = thread->curr_submit_i - thread->last_submit_i;
+
+        if (thread->curr_submit_i != thread->last_submit_i) {
+            cuikperf_region_start("uring_submit", NULL);
+
+            // io_uring_submit_and_wait(&thread->io_ring, 1);
+            // assert(z < 512);
+            // histo[z] += 1;
+
             io_uring_submit(&thread->io_ring);
             thread->last_submit_t = t;
             thread->last_submit_i = thread->curr_submit_i;
@@ -520,7 +555,7 @@ static void issue_load(TPool* pool, TPool_Thread* current_thread) {
         // If the I/O thread is currently backed up, don't run high priority tasks
         // since those are meant to issue more requests.
         uint64_t est = estimate_io_load(current_thread);
-        bool now_overloaded = est > (POOL_IO_DEPTH * 3) / 4;
+        bool now_overloaded = est > (POOL_IO_DEPTH * 1) / 4;
 
         if (overloaded != now_overloaded) {
             if (overloaded) {
@@ -637,9 +672,9 @@ int _tpool_worker(void *ptr) {
         if (!pool->running) { break; }
 
         pool->sleeping_tasks |= 1ull << (tpool_current_thread_idx % 64ull);
-        cuikperf_region_end();
+        // cuikperf_region_end();
         futex_wait(&pool->tasks_available, state);
-        cuikperf_region_start("Worker", NULL);
+        // cuikperf_region_start("Worker", NULL);
     }
     cuikperf_region_end();
 
@@ -675,28 +710,13 @@ void tpool_io_prep(TPool* pool) {
     tpool_init_io(pool, &pool->threads[tpool_current_thread_idx]);
 }
 
-void tpool_io_sync(TPool* pool) {
-    assert(tpool_is_pool_thread);
+void tpool_io_read_flush(TPool* pool) {
+    tpool_io_prep(pool);
     TPool_Thread* thread = &pool->threads[tpool_current_thread_idx];
-
-    #if CUIK_USE_URING
-    if (thread->has_pair) {
-        uint64_t t = cuik_time_in_nanos();
-        uint64_t elapsed = t - thread->last_submit_t;
-
-        if (thread->curr_submit_i != thread->last_submit_i) {
-            cuikperf_region_start("uring_submit", NULL);
-            // io_uring_submit_and_wait(&thread->io_ring, 1);
-            io_uring_submit(&thread->io_ring);
-            thread->last_submit_t = t;
-            thread->last_submit_i = thread->curr_submit_i;
-            cuikperf_region_end();
-        }
-    }
-    #endif
+    try_submit_io(pool, thread, false);
 }
 
-void tpool_io_read(TPool* pool, int fd, size_t offset, size_t size, void* data, tpool_io_task_proc* fn, void* arg0, void* arg1, void* arg2) {
+void tpool_io_read(TPool* pool, int fd, size_t offset, size_t size, void* data, tpool_io_task_proc* fn, void* arg0, void* arg1, void* arg2, bool batch) {
     tpool_io_prep(pool);
 
     assert((offset & 511) == 0);
@@ -712,16 +732,21 @@ void tpool_io_read(TPool* pool, int fd, size_t offset, size_t size, void* data, 
     uint64_t curr = thread->used_entries[0];
     for (;;) {
         // Check the other bit words, if we run out then wait for io_uring
+        bool b = false;
         while (curr == UINT64_MAX) {
             i++;
             if (i == POOL_IO_DEPTH / 64) {
-                cuikperf_region_start("slot_pressure", NULL);
+                if (!b) cuikperf_region_start("slot_pressure", NULL);
                 io_uring_submit_and_wait(ring, 1);
                 i = 0;
-                cuikperf_region_end();
+                b = true;
             }
 
             curr = thread->used_entries[i];
+        }
+
+        if (b) {
+            cuikperf_region_end();
         }
 
         uint64_t free_i = __builtin_ffsll(~curr) - 1;
@@ -746,7 +771,10 @@ void tpool_io_read(TPool* pool, int fd, size_t offset, size_t size, void* data, 
 
             thread->curr_submit_i++;
             thread->io_stat_tail++;
-            try_submit_io(pool, thread, false);
+
+            if (!batch) {
+                try_submit_io(pool, thread, false);
+            }
 
             // printf("  READ %d:%zx:%zd (%p %zu)\n", fd, offset / 4096, size / 4096, sqe, free_i);
             break;
@@ -928,6 +956,10 @@ void tpool_destroy(TPool *pool) {
         tpool_queue_delete(&pool->threads[i].queue_hi);
         tpool_queue_delete(&pool->threads[i].queue_lo);
     }
+
+    /* for (int i = 0; i < 512; i++) {
+    if (histo[i]) printf("%d;%d\n", i, histo[i]);
+    } */
 
     cuik_free(pool->threads);
     cuikperf_region_end();

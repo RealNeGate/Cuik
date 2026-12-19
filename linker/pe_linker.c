@@ -421,7 +421,7 @@ void pe_append_module(TPool* pool, void** args) {
                         .src_offset = actual_pos,
                         .type = TB_OBJECT_RELOC_ADDR64,
                         .target = s->address
-                    };
+                        };
                 }
             }
         }
@@ -741,7 +741,7 @@ static bool pe_export(TB_Linker* l, const char* file_name) {
     tb_linker_complete_appends(l);
 
     if (1) {
-        printf("A %zu\n", nbhm_count(&l->symbols));
+        // printf("A %zu\n", nbhm_count(&l->symbols));
         cuikperf_region_end();
         return false;
     }
@@ -928,7 +928,7 @@ static bool pe_export(TB_Linker* l, const char* file_name) {
         .symbol_count = 0,
         .optional_header_size = sizeof(PE_OptionalHeader64),
         .flags = 0x2 | 0x0020 /* executable, >2GB */
-    };
+        };
 
     if (l->subsystem == TB_WIN_SUBSYSTEM_EFI_APP) {
         header.flags |= 0x2000; // DLL
@@ -1251,4 +1251,4 @@ TB_LinkerVtbl tb__linker_pe = {
     .classify_input = pe_classify_input,
     .parse_reloc    = pe_parse_reloc,
     .export         = pe_export
-};
+    };

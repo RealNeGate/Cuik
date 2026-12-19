@@ -33,8 +33,12 @@
 enum {
     // should at least be 60 (archive member header) + 20 (COFF header), rounded
     // to the next pow2.
-    PREFETCH_BLOCK_SIZE = 1024,
+    PREFETCH_BLOCK_SIZE = 4096,
     FILE_BLOCK_SIZE     = 4*1024,
+
+    // 256 * 4K is 1M
+    // 128 * 4K is 0.5M
+    LINKER_MAX_READAHEAD = 128,
 };
 
 typedef void TB_LinkerAppendFn(TPool* pool, void** args);
@@ -77,12 +81,14 @@ struct BCache_Job {
 
     // Readahead state
     BCache_File* last_read_file;
-    size_t last_read_start;
+
     size_t last_read_end;
     size_t readahead_dist;
+    size_t lookahead_index; // When  to do the next readahead
+    size_t readahead_index; // Where to do the next readahead
 
     // Wait state
-    struct {
+    struct BCache_Wait {
         // Defines the commit word we're snooping
         uint32_t snoop_row;
         // Represents what we need the block word to look like

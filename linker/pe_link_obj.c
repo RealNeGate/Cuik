@@ -246,6 +246,7 @@ static void process_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj
                 COFF_AuxSectionSymbol* comdat_aux = comdat_sections[section_idx];
                 TB_ASSERT(sym->type != TB_OBJECT_SYMBOL_WEAK_EXTERN);
                 if (comdat_aux) {
+                    cuikperf_region_start("T", NULL);
                     s->flags |= TB_LINKER_SYMBOL_COMDAT;
                     comdat_sections[section_idx] = NULL;
 
@@ -263,6 +264,7 @@ static void process_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj
                         sec2piece[section_idx] = NULL;
                         s = new_s;
                     }
+                    cuikperf_region_end();
                     goto skip;
                 } else if (p == &UNKNOWN_LEADER) {
                     COFF_AuxSectionSymbol* comdat_aux = sym->extra;
@@ -297,9 +299,7 @@ static void process_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj
             // insert into global symbol table
             if (s != NULL && sym->type != TB_OBJECT_SYMBOL_STATIC) {
                 assert((s->flags & TB_LINKER_SYMBOL_COMDAT) == 0);
-                // cuikperf_region_start("S", NULL);
                 s = tb_linker_symbol_insert(l, s, true);
-                // cuikperf_region_end();
             }
 
             skip:;

@@ -1,7 +1,7 @@
 
 enum {
-    LAZY_IMPORT_BATCH_SIZE = 1024,
-    LAZY_IMPORT_STRTAB_MUNCH = 8*1024,
+    LAZY_IMPORT_BATCH_SIZE   = 1024,
+    LAZY_IMPORT_STRTAB_MUNCH = 64*1024,
 };
 
 static size_t ideally_fast_skip16(const char* strtab, int limit, size_t str_head, size_t str_tail) {
@@ -112,7 +112,7 @@ static bool step_lib_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj, T
             COFF_ArchiveMemberHeader second;
             memcpy(&second, &raw_map[file_offset], sizeof(COFF_ArchiveMemberHeader));
             if (memcmp(second.name, (char[16]) { "/               " }, 16) != 0) {
-                fprintf(stderr, "TB archive parser: second archive member name is invalid\n");
+                fprintf(stderr, "TB archive parser: second archive member name is invalid, %.*s\n", 16, second.name);
                 return false;
             }
             lib->second_size = tb__parse_decimal_int(sizeof(second.size), second.size);
@@ -138,12 +138,12 @@ static bool step_lib_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj, T
             uint8_t* second = &raw_map[lib->second_base];
 
             // TODO(NeGate): better error checking for bad files
-            memcpy(&lib->symbol_count, &second[4 + lib->member_count*sizeof(uint32_t)], sizeof(uint32_t));
-            lib->symbols = (uint16_t*) &second[8 + lib->member_count*sizeof(uint32_t)];
+            memcpy(&lib->symbol_count, &second[4 + lib->member_count*4], sizeof(uint32_t));
+            lib->symbols = (uint16_t*) &second[8 + lib->member_count*4];
 
             size_t file_offset = lib->second_base;
-            file_offset += 4 + lib->member_count*sizeof(uint32_t);
-            file_offset += 4 + lib->symbol_count*sizeof(uint16_t);
+            file_offset += 4 + lib->member_count*4;
+            file_offset += 4 + lib->symbol_count*2;
             lib->symbol_strtab = file_offset;
             JOB_READ(3, lib->symbol_base, lib->symbol_strtab - lib->symbol_base, NULL);
         }
@@ -167,8 +167,14 @@ static bool step_lib_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj, T
                 file_offset = (file_offset + 1u) & ~1u;
             }
 
-            lib->string_tail = 4096;
-            JOB_READ(5, lib->symbol_strtab, 4096, NULL);
+            // Round down to only grab a page at first
+            // size_t top = lib->second_base + lib->second_size;
+            size_t top = lib->symbol_strtab + LAZY_IMPORT_STRTAB_MUNCH;
+            if (top > lib->header.file->size) {
+                top = lib->header.file->size;
+            }
+            lib->string_tail = top - lib->symbol_strtab;
+            JOB_READ(5, lib->symbol_strtab, lib->string_tail, NULL);
         }
 
         // Parse lazy symbols
@@ -195,13 +201,14 @@ static bool step_lib_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj, T
                         readahead = strtab_size;
                     }
                     assert(readahead == strtab_size || readahead > string_head);
-                    // printf("READAHEAD %p %08zx %08zx\n", lib, string_head, readahead);
 
                     // writeback
                     lib->symbol_i    = symbol_i;
                     lib->string_head = string_head;
                     lib->string_tail = string_tail = readahead;
                     lib->header.stage = 1;
+
+                    // printf("READAHEAD %p %08zx %08zx\n", lib, string_head, readahead);
 
                     cuikperf_region_end();
                     JOB_READ(5, lib->symbol_strtab + string_head, readahead - string_head, NULL);
@@ -235,13 +242,17 @@ static bool step_lib_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj, T
                 if (!distribute) {
                     assert(offset_index < lib->member_count);
                     assert(lib->members[offset_index] < lib->header.file->size);
+
                     TB_LinkerSymbol* s = tb_linker_moar_mem(sizeof(TB_LinkerSymbol));
                     *s = (TB_LinkerSymbol){
                         .name   = { (const uint8_t*) name, (next - string_head) - 1 },
                         .tag    = TB_LINKER_SYMBOL_LAZY,
                         .lazy   = { NULL, lib, lib->members[offset_index] },
                     };
+
+                    #if 1
                     s = tb_linker_symbol_insert(l, s, true);
+                    #endif
 
                     uint64_t start = __rdtsc();
                     lib->hashes += symhs_hash(s);
