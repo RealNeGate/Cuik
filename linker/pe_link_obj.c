@@ -245,12 +245,18 @@ static void process_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj
     }
 
     CUIK_TIMED_BLOCK("apply symbols") {
+        int histo[10] = { 0 };
+
         size_t i = 0;
         while (i < parser.symbol_count) {
             assert(sym_count < parser.symbol_count);
             TB_ObjectSymbol* sym = &syms[sym_count++];
+            cuikperf_region_start("s", NULL);
             size_t c = tb_coff_parse_symbol(&parser, i, sym);
+            cuikperf_region_end();
             TB_ASSERT(c > 0);
+
+            histo[sym->type]++;
 
             TB_LinkerSymbol* s = NULL;
             if (sym->section_num > 0) {
@@ -259,11 +265,13 @@ static void process_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj
                 COFF_SectionHeader* sec = &sections[section_idx];
                 TB_LinkerSectionPiece* p = sec2piece[section_idx];
 
+                cuikperf_region_start("I", NULL);
                 s = tb_linker_moar_mem(sizeof(TB_LinkerSymbol));
                 *s = (TB_LinkerSymbol){
                     .name   = sym->name,
                     .tag    = TB_LINKER_SYMBOL_NORMAL,
-                    .normal = { p, sym->value } // , order + section_idx }
+                    .normal = { p, sym->value }
+                    // , order + section_idx
                 };
 
                 #if 0
@@ -276,14 +284,15 @@ static void process_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj
                 COFF_AuxSectionSymbol* comdat_aux = comdat_sections[section_idx];
                 TB_ASSERT(sym->type != TB_OBJECT_SYMBOL_WEAK_EXTERN);
                 if (comdat_aux) {
-                    // cuikperf_region_start("T", NULL);
                     s->tag = TB_LINKER_SYMBOL_COMDAT;
                     comdat_sections[section_idx] = NULL;
 
                     // private COMDATs always win
                     TB_LinkerSymbol* new_s = s;
                     if (sym->type != TB_OBJECT_SYMBOL_STATIC) {
+                        cuikperf_region_start("J", NULL);
                         new_s = tb_linker_symbol_insert(l, s, true);
+                        cuikperf_region_end();
                     }
 
                     // construct section piece now, dedup this code
@@ -294,8 +303,6 @@ static void process_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj
                         sec2piece[section_idx] = NULL;
                         s = new_s;
                     }
-                    // cuikperf_region_end();
-                    goto skip;
                 } else if (p == &UNKNOWN_LEADER) {
                     COFF_AuxSectionSymbol* comdat_aux = sym->extra;
                     if (comdat_aux && comdat_aux->selection != 5) {
@@ -305,11 +312,10 @@ static void process_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj
 
                     assert(sym->ordinal == i);
                     dyn_array_put(pending_indices, sym);
-                    goto skip;
-                } else if (p == NULL) {
-                    // If we're not COMDAT bs we should have a section piece
-                    goto skip;
+                } else if (p != NULL && sym->type != TB_OBJECT_SYMBOL_STATIC) {
+                    s = tb_linker_symbol_insert(l, s, true);
                 }
+                cuikperf_region_end();
             } else if (sym->type == TB_OBJECT_SYMBOL_EXTERN || sym->type == TB_OBJECT_SYMBOL_WEAK_EXTERN) {
                 // symbols without a section number are proper externals (ones defined somewhere
                 // else that we might want)
@@ -322,22 +328,28 @@ static void process_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj
                 if (sym->type == TB_OBJECT_SYMBOL_WEAK_EXTERN) {
                     dyn_array_put(weak_syms, sym);
                 }
-            } else {
-                // log_debug("skipped %.*s", (int) sym->name.length, sym->name.data);
-            }
 
-            // insert into global symbol table
-            if (s != NULL && sym->type != TB_OBJECT_SYMBOL_STATIC) {
-                assert(s->tag != TB_LINKER_SYMBOL_COMDAT);
                 s = tb_linker_symbol_insert(l, s, true);
             }
 
-            skip:;
             // write into symbol mapping (including whatever aux data "padding")
             sym->user_data = s;
             symbol_map[i] = s;
             FOR_N(j, 1, c) { symbol_map[i+j] = NULL; }
             i += c;
+        }
+
+        static const char* NAMES[10] = {
+            [TB_OBJECT_SYMBOL_EXTERN] = "EXTERN",
+            [TB_OBJECT_SYMBOL_WEAK_EXTERN] = "WEAK EXTERN",
+            [TB_OBJECT_SYMBOL_IMPORT] = "IMPORT",
+            [TB_OBJECT_SYMBOL_STATIC] = "STATIC",
+            [TB_OBJECT_SYMBOL_SECTION] = "SECTION",
+            [9] = "PENDING",
+        };
+
+        FOR_N(i, 0, 10) {
+            if (histo[i]) { printf("%s %d\n", NAMES[i], histo[i]); }
         }
     }
 

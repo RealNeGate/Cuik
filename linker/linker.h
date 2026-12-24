@@ -36,9 +36,7 @@ enum {
     PREFETCH_BLOCK_SIZE = 4096,
     FILE_BLOCK_SIZE     = 4*1024,
 
-    // 256 * 4K is 1M
-    // 128 * 4K is 0.5M
-    LINKER_MAX_READAHEAD = 128,
+    LINKER_MAX_READAHEAD = 256 * 1024,
 };
 
 typedef void TB_LinkerAppendFn(TPool* pool, void** args);
@@ -79,14 +77,6 @@ struct BCache_Job {
 
     uint64_t read_start;
 
-    // Readahead state
-    BCache_File* last_read_file;
-
-    size_t last_read_end;
-    size_t readahead_dist;
-    size_t lookahead_index; // When  to do the next readahead
-    size_t readahead_index; // Where to do the next readahead
-
     // Wait state
     struct BCache_Wait {
         // Defines the commit word we're snooping
@@ -111,6 +101,22 @@ struct BCache_Job {
 
     char extra[];
 };
+
+typedef struct {
+    // Window of available space
+    size_t head, tail;
+
+    size_t offset, stride, limit, munch, byte_limit;
+
+    // Readahead system
+    BCache_File* file;
+    size_t la_index; // When  to do the next readahead
+    size_t ra_index; // Where to do the next readahead
+    size_t ra_dist;
+} BCache_ArrayReader;
+
+void bcache_array_reader_init(BCache_ArrayReader* reader, BCache_File* file, size_t offset, size_t stride, size_t limit);
+bool bcache_array_reader_consume(TB_Linker* l, BCache_ArrayReader* reader, BCache_Job* job, bool force);
 
 // block cache, we're not depending on the OS for file caching so
 // we need an approach to avoiding duplicate block reads.
@@ -180,8 +186,8 @@ struct TB_LinkerArchive {
     uint32_t symbol_strtab;
 
     // Lazy parser state
-    size_t symbol_i, string_head, string_tail;
-    size_t munch_start, munch_start_sym;
+    BCache_ArrayReader strings;
+    size_t symbol_i, munch_start, munch_start_sym;
 
     // String can be interrupted midway through parsing, if so this
     // value will be non-0 and represent the lastest byte position

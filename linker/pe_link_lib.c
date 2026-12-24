@@ -185,69 +185,45 @@ static bool step_lib_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj, T
             }
 
             // Round down to only grab a page at first
-            // size_t top = lib->second_base + lib->second_size;
-            size_t top = lib->symbol_strtab + LAZY_IMPORT_STRTAB_MUNCH;
-            if (top > lib->header.file->size) {
-                top = lib->header.file->size;
-            }
-            lib->string_tail = top - lib->symbol_strtab;
-            JOB_READ(5, lib->symbol_strtab, lib->string_tail, NULL);
+            size_t top = lib->second_base + lib->second_size;
+            bcache_array_reader_init(&lib->strings, lib->header.file, lib->symbol_strtab, 1, top - lib->symbol_strtab);
+            job->state = 5;
         }
 
         // Parse lazy symbols
         case 5: {
-            cuikperf_region_start("chunk", NULL);
-
             size_t symbol_i = lib->symbol_i;
-            size_t string_head = lib->string_head;
-            size_t string_tail = lib->string_tail;
             size_t second_size = lib->second_size;
-            size_t string_split = lib->string_split;
 
             size_t strtab_size = (lib->second_base + second_size) - lib->symbol_strtab;
             char* strtab = (char*) &lib->header.file->raw_map[lib->symbol_strtab];
             assert(strtab != NULL);
 
-            bool distribute = false; // l->jobs.pool != NULL && tpool_num_threads(l->jobs.pool) > 1;
             while (symbol_i < lib->symbol_count) {
                 // Fetch ahead on the string table, the only reason we're even breaking it
                 // up into pieces is to allow avoid stalling all other workers and read requests
                 // while we wait for ours.
-                if (string_split == string_tail || (string_tail != strtab_size && string_head >= string_tail)) {
-                    size_t readahead = string_tail + LAZY_IMPORT_STRTAB_MUNCH;
-                    if (readahead > strtab_size) {
-                        readahead = strtab_size;
-                    }
-                    assert(readahead == strtab_size || readahead > string_head);
-
-                    // writeback
-                    lib->symbol_i    = symbol_i;
-                    lib->string_head = string_head;
-                    lib->string_tail = string_tail = readahead;
-                    lib->string_split = string_split;
-                    lib->header.stage = 1;
-
-                    // printf("READAHEAD %p %08zx %08zx\n", lib, string_head, readahead);
-
-                    cuikperf_region_end();
-                    JOB_READ(5, lib->symbol_strtab + string_head, readahead - string_head, NULL);
-                    cuikperf_region_start("chunk", NULL);
+                if (!bcache_array_reader_consume(l, &lib->strings, job, lib->string_split == lib->strings.tail)) {
+                    return false;
                 }
 
+                size_t string_head = lib->strings.head;
+                size_t string_tail = lib->strings.tail;
+
                 size_t next;
-                if (string_split && symbol_i < lib->symbol_count && string_head != string_tail) {
+                if (lib->string_split && symbol_i < lib->symbol_count && string_head != string_tail) {
                     assert(string_head < strtab_size);
                     uint16_t offset_index = lib->symbols[symbol_i] - 1;
                     const char* name = &strtab[string_head];
 
                     size_t next = ideally_fast_skip16(strtab, 1, lib->string_split, string_tail);
                     if (string_tail != strtab_size && next == string_tail && strtab[next - 1] != 0) {
-                        string_split = next;
+                        lib->string_split = next;
                         continue;
                     }
 
                     add_lazy_sym(l, lib, name, (next - string_head) - 1, offset_index, symbol_i);
-                    symbol_i += 1, string_head = next, string_split = 0;
+                    symbol_i += 1, string_head = next, lib->string_split = 0;
                 }
 
                 // Hot loop, insert symbols
@@ -261,22 +237,19 @@ static bool step_lib_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj, T
                     // technically you can run into an arbitrary count of these but
                     // it's unlikely you'll hit even 2 in a row.
                     if (string_tail != strtab_size && next == string_tail && strtab[next - 1] != 0) {
-                        string_split = next;
+                        lib->string_split = next;
                         break;
                     }
 
                     add_lazy_sym(l, lib, name, (next - string_head) - 1, offset_index, symbol_i);
                     symbol_i += 1, string_head = next;
                 }
-            }
 
-            if (distribute && symbol_i != lib->munch_start) {
-                void* args[3] = { lib, (void*) lib->munch_start, (void*) lib->munch_start_sym };
-                tb_linker_job_submit_N(l, lazy_import_task, 3, args);
+                lib->strings.head = string_head;
+                lib->symbol_i = symbol_i;
             }
 
             // printf("THROUGHPUT %.3f ns/op | %.3f clk/op | %d\n", cuik_special_time(lib->total_time) / (double) lib->symbol_count, lib->total_time / (double) lib->symbol_count, lib->symbol_count);
-            cuikperf_region_end();
             return true;
         }
     }

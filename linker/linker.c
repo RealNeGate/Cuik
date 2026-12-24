@@ -88,10 +88,8 @@ static bool namehs_cmp(const void* a, const void* b) {
 static uint32_t symhs_hash(const void* a) {
     const TB_Slice* sym = a;
     // histo1[sym->length > 999 ? 999 : sym->length] += 1;
-    // cuikperf_region_start("h", NULL);
     // uint32_t h = tb__murmur3_32(sym->data, sym->length);
     uint64_t h = xxh_64(sym->data, sym->length, 0);
-    // cuikperf_region_end();
     return h;
 }
 
@@ -324,9 +322,6 @@ static void bcache_issue_raw_read2(TB_Linker* l, BCache_File* file, uint32_t fir
                 while (fresh) {
                     size_t j = __builtin_ffsll(fresh) - 1;
                     size_t width = fresh == UINT64_MAX ? 64 : __builtin_ffsll(~(fresh >> j)) - 1;
-                    if (width > 64) {
-                        width = 64;
-                    }
 
                     uint64_t block = i*64 + j;
                     uint64_t group_mask = UINT64_MAX >> (64 - width);
@@ -565,9 +560,6 @@ bool tb_linker_job_is_cached(TB_Linker* l, BCache_File* file, size_t offset, siz
     return ready;
 }
 
-static size_t smin(size_t a, size_t b) { return a < b ? a : b; }
-static size_t smax(size_t a, size_t b) { return a > b ? a : b; }
-
 bool tb_linker_job_read_FAST(TB_Linker* l, BCache_Job* job, size_t offset, size_t size, void** buffer) {
     BCache_File* file = job->file;
     if (buffer) {
@@ -577,6 +569,8 @@ bool tb_linker_job_read_FAST(TB_Linker* l, BCache_Job* job, size_t offset, size_
     if (size == 0) {
         return true;
     }
+
+    // printf("READ_REQ[%d]: %zu %zu (%.f MiB)\n", job->id, offset, size, size / (1024.0f * 1024.0f));
 
     // Read in aligned blocks
     size_t first_block = offset / FILE_BLOCK_SIZE;
@@ -604,62 +598,6 @@ bool tb_linker_job_read_FAST(TB_Linker* l, BCache_Job* job, size_t offset, size_
         }
     }
 
-    // printf("  TOCH %d [%zu %zu | %zu %zu]\n", ready, job->last_read_end, job->last_read_end + job->readahead_dist, first_block, first_miss);
-
-    #if 1
-    // If we touch within the windows, we're going sequential
-    size_t readahead_base = job->last_read_end;
-    size_t readahead_end  = job->readahead_index;
-
-    size_t i1 = smax(readahead_base, first_block);
-    size_t i2 = smin(readahead_end,  last_block);
-
-    // Readahead logic, this works by just issuing loads to file blocks we think
-    // we'll be accessing soon.
-    if (job->last_read_file == job->file && i1 <= i2) {
-        // We're hitting sequential reads
-        job->last_read_end = last_block;
-
-        // When do we prefetch
-        if (last_block >= job->lookahead_index) {
-            job->readahead_dist *= 4;
-            if (job->readahead_dist > LINKER_MAX_READAHEAD) {
-                job->readahead_dist = LINKER_MAX_READAHEAD;
-            }
-
-            size_t prefetch_start = job->readahead_index;
-            if (prefetch_start < last_block) {
-                prefetch_start = last_block + 1;
-            }
-
-            size_t prefetch_end = prefetch_start + job->readahead_dist;
-            if (prefetch_end > file->block_count) {
-                prefetch_end = file->block_count;
-            }
-
-            if (prefetch_start < prefetch_end) {
-                cuikperf_region_start("prefetch", NULL);
-                // printf("PREFETCH [%zu %zu] %zu [%zu %zu] (%zu)\n", first_block, last_block, first_miss, prefetch_start, prefetch_end, prefetch_end - prefetch_start);
-                bcache_issue_raw_read2(l, file, prefetch_start, prefetch_end, true);
-                cuikperf_region_end();
-            }
-
-            // Update readahead window
-            job->readahead_index = prefetch_end;
-            job->lookahead_index = prefetch_start + (job->readahead_dist / 2);
-            // printf("WINDOW: %zu %zu\n", job->lookahead_index, job->readahead_index);
-        }
-    } else {
-        // printf("MISS!!!\n");
-        job->readahead_dist = 1;
-        job->last_read_file = job->file;
-        job->last_read_end = last_block;
-        job->lookahead_index = last_block;
-        job->readahead_index = last_block + 1;
-    }
-    #endif
-
-    // printf("%s %zu %zu %zu %zu\n", ready ? "HIT " : "MISS", first_block, first_miss, last_block, first_miss - first_block);
     if (ready) {
         return true;
     }
@@ -701,10 +639,6 @@ void tb_linker_job_file(BCache_Job* job, BCache_File* file) {
     job->file = file;
 }
 
-/* if (tpool_is_high_io_load(l->jobs.pool)) {
-tpool_io_sync(l->jobs.pool);
-} */
-
 void tb_linker_issue_prefetch(TB_Linker* l, TB_LinkerObject* obj) {
     // If there's too much stuff in motion, just push to worker and queue IO later
     if (0 && tpool_is_high_io_load(l->jobs.pool)) {
@@ -727,6 +661,74 @@ void tb_linker_issue_prefetch(TB_Linker* l, TB_LinkerObject* obj) {
             tpool_add_task2(l->jobs.pool, false, bcache_job_forward, 2, args);
         }
     }
+}
+
+////////////////////////////////
+// Array reader
+////////////////////////////////
+static size_t smin(size_t a, size_t b) { return a < b ? a : b; }
+static size_t smax(size_t a, size_t b) { return a > b ? a : b; }
+
+enum { ARRAY_READER_MUNCH = 16*1024 };
+
+void bcache_array_reader_init(BCache_ArrayReader* reader, BCache_File* file, size_t offset, size_t stride, size_t limit) {
+    *reader = (BCache_ArrayReader){
+        .file = file,
+        .offset = offset,
+        .stride = stride,
+        .limit = limit,
+        .munch = (ARRAY_READER_MUNCH + stride - 1) / stride,
+        .byte_limit = offset + limit*stride,
+        .ra_dist = ARRAY_READER_MUNCH,
+    };
+}
+
+bool bcache_array_reader_consume(TB_Linker* l, BCache_ArrayReader* reader, BCache_Job* job, bool force) {
+    if ((force || reader->head == reader->tail) && reader->tail != reader->limit) {
+        size_t next_tail = reader->tail + reader->munch;
+        if (next_tail > reader->limit) {
+            next_tail = reader->limit;
+        }
+
+        // Direct readahead
+        size_t read_start = reader->offset + (reader->tail * reader->stride);
+        size_t read_end   = reader->offset + (next_tail    * reader->stride);
+        // Align to blocks
+        read_start = read_start & -FILE_BLOCK_SIZE;
+        read_end   = (read_end + FILE_BLOCK_SIZE - 1) & -FILE_BLOCK_SIZE;
+        reader->tail = next_tail;
+
+        // Prefetch
+        if (read_end >= reader->la_index) {
+            reader->ra_dist *= 2;
+            if (reader->ra_dist > LINKER_MAX_READAHEAD) {
+                reader->ra_dist = LINKER_MAX_READAHEAD;
+            }
+
+            size_t prefetch_start = smax(reader->ra_index, read_end);
+            size_t prefetch_end   = smin(prefetch_start + reader->ra_dist, reader->byte_limit);
+            // Update readahead window
+            reader->ra_index = prefetch_end;
+            reader->la_index = prefetch_start + (reader->ra_dist / 2);
+            // Align to blocks
+            prefetch_start = prefetch_start & -FILE_BLOCK_SIZE;
+            prefetch_end   = (prefetch_end + FILE_BLOCK_SIZE - 1) & -FILE_BLOCK_SIZE;
+
+            // printf("PREF %zu, %zu (%zu)\n", prefetch_start / FILE_BLOCK_SIZE, prefetch_end / FILE_BLOCK_SIZE, (prefetch_end - prefetch_start) / FILE_BLOCK_SIZE);
+            cuikperf_region_start("prefetch", NULL);
+            bcache_issue_raw_read2(l, reader->file, prefetch_start / FILE_BLOCK_SIZE, prefetch_end / FILE_BLOCK_SIZE, true);
+            cuikperf_region_end();
+        }
+
+        // Immediate ask for more bytes
+        bool v = tb_linker_job_read_FAST(l, job, read_start, read_end - read_start, NULL);
+        // printf("READ %zu, %zu (%d)\n", read_start / FILE_BLOCK_SIZE, read_end / FILE_BLOCK_SIZE, v);
+        if (!v) {
+            return false;
+        }
+    }
+
+    return true;
 }
 
 void tb_linker_worker_init(TB_Linker* l) {
@@ -1490,7 +1492,7 @@ void tb_linker_lazy_resolve(TB_Linker* l, TB_LinkerSymbol* sym) {
         return;
     }
 
-    #if 1
+    #if 0
     cuikperf_region_start("lazy resolve", NULL);
     log_info("Load object file at %d:%zu (for %.*s)", lib->header.file->fd, offset, (int) sym->name.length, sym->name.data);
     tb_linker_issue_prefetch(obj->linker, obj);

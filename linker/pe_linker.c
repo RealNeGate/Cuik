@@ -746,7 +746,7 @@ static bool pe_export(TB_Linker* l, const char* file_name) {
     cuikperf_region_start("linker", NULL);
     tb_linker_complete_appends(l);
 
-    if (0) {
+    if (1) {
         // printf("A %zu\n", nbhm_count(&l->symbols));
         cuikperf_region_end();
         return false;
