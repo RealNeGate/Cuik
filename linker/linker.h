@@ -51,7 +51,7 @@ typedef struct BCache_Job BCache_Job;
 typedef bool BCache_Fn(TB_Linker* l, BCache_Job* job, void* arg);
 
 enum {
-    BCACHE_MAX_SNOOPERS = 1024,
+    BCACHE_MAX_SNOOPERS = 4096,
     BCACHE_MAX_PROBES   = 16,
 };
 
@@ -313,14 +313,13 @@ static uint64_t tb_linker_section_rva(TB_LinkerSection* s) { return s->segment->
 static uint64_t tb_linker_section_file_pos(TB_LinkerSection* s) { return s->segment->offset + s->offset; }
 
 typedef enum TB_LinkerSymbolTag {
-    TB_LINKER_SYMBOL_ABSOLUTE = 0,
-
-    TB_LINKER_SYMBOL_UNKNOWN,
+    TB_LINKER_SYMBOL_UNKNOWN = 0,
 
     // the rest of the object hasn't been loaded... yet
     TB_LINKER_SYMBOL_LAZY,
 
     // external linkage
+    TB_LINKER_SYMBOL_COMDAT,
     TB_LINKER_SYMBOL_NORMAL,
 
     // used for windows stuff as "__ImageBase"
@@ -334,13 +333,14 @@ typedef enum TB_LinkerSymbolTag {
 
     // imported from shared object (named with __imp_)
     TB_LINKER_SYMBOL_IMPORT,
+
+    TB_LINKER_SYMBOL_ABSOLUTE,
 } TB_LinkerSymbolTag;
 
 typedef enum TB_LinkerSymbolFlags {
     TB_LINKER_SYMBOL_WEAK   = 1,
     TB_LINKER_SYMBOL_USED   = 2,
     TB_LINKER_SYMBOL_GLOBAL = 4,
-    TB_LINKER_SYMBOL_COMDAT = 8,
 } TB_LinkerSymbolFlags;
 
 typedef enum {
@@ -432,11 +432,13 @@ typedef struct TB_LinkerVtbl {
     // parsing the header to know what we're even looking at.
     bool (*classify_input)(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj);
 
+    TB_LinkerSymbol* (*find_reloc_target)(TB_Linker* l, TB_LinkerSectionPiece* p, size_t i);
     void (*parse_reloc)(TB_Linker* l, TB_LinkerSectionPiece* p, size_t reloc_i, TB_LinkerReloc* out_reloc);
     bool (*export)(TB_Linker* l, const char* file_name);
 } TB_LinkerVtbl;
 
-typedef void(*RelocParser)(TB_Linker* l, TB_LinkerSectionPiece* p, size_t reloc_i, TB_LinkerReloc* out_reloc);
+typedef void (*RelocParser)(TB_Linker* l, TB_LinkerSectionPiece* p, size_t reloc_i, TB_LinkerReloc* out_reloc);
+typedef TB_LinkerSymbol* (*RelocTarget)(TB_Linker* l, TB_LinkerSectionPiece* p, size_t reloc_i);
 
 typedef struct TB_Linker TB_Linker;
 struct TB_Linker {
@@ -561,6 +563,8 @@ void tb_linker_job_submit_1(TB_Linker* l, tpool_task_proc* fn, void* arg);
 void tb_linker_job_submit_N(TB_Linker* l, tpool_task_proc* fn, int count, void** args);
 void tb_linker_job_done(TB_Linker* l);
 
+void bcache_job_forward(TPool* pool, void** args);
+
 // General linker job
 void tb_linker_export_pieces(TB_Linker* l);
 
@@ -574,6 +578,7 @@ BCache_Job* tb_linker_job_new(TB_Linker* l, BCache_File* file, BCache_Fn* fn, vo
 void tb_linker_job_file(BCache_Job* job, BCache_File* file);
 void tb_linker_job_read(TB_Linker* l, BCache_Job* job, size_t offset, size_t size, void** buffer);
 bool tb_linker_job_read_FAST(TB_Linker* l, BCache_Job* job, size_t offset, size_t size, void** buffer);
+void tb_linker_job_prefetch(TB_Linker* l, BCache_File* file, size_t offset, size_t size);
 
 void  tb_linker_worker_init(TB_Linker* l);
 void* tb_linker_moar_mem(size_t size);

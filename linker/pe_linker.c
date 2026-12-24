@@ -361,7 +361,7 @@ void pe_append_module(TPool* pool, void** args) {
             };
 
             if (p->flags & TB_LINKER_PIECE_COMDAT) {
-                s->flags |= TB_LINKER_SYMBOL_COMDAT;
+                s->tag = TB_LINKER_SYMBOL_COMDAT;
             }
             func_out->parent->super.address = insert_global_symbol(l, s, func_out->parent->super.linkage == TB_LINKAGE_PRIVATE);
         }
@@ -429,6 +429,12 @@ void pe_append_module(TPool* pool, void** args) {
 
     cuikperf_region_end();
     tb_linker_job_done(l);
+}
+
+static TB_LinkerSymbol* pe_find_reloc_target(TB_Linker* l, TB_LinkerSectionPiece* p, size_t i) {
+    COFF_ImageReloc* relocs = (COFF_ImageReloc*) p->relocs;
+    size_t sym_i = relocs[i].SymbolTableIndex;
+    return tb_linker_root_symbol(l, p->symbol_map[sym_i]);
 }
 
 static void pe_parse_reloc(TB_Linker* l, TB_LinkerSectionPiece* p, size_t reloc_i, TB_LinkerReloc* out_reloc) {
@@ -740,7 +746,7 @@ static bool pe_export(TB_Linker* l, const char* file_name) {
     cuikperf_region_start("linker", NULL);
     tb_linker_complete_appends(l);
 
-    if (1) {
+    if (0) {
         // printf("A %zu\n", nbhm_count(&l->symbols));
         cuikperf_region_end();
         return false;
@@ -1249,6 +1255,7 @@ TB_LinkerVtbl tb__linker_pe = {
     .init           = pe_init,
     .find_lib       = pe_find_lib,
     .classify_input = pe_classify_input,
+    .find_reloc_target = pe_find_reloc_target,
     .parse_reloc    = pe_parse_reloc,
     .export         = pe_export
     };

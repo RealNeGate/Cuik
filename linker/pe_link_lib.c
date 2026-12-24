@@ -77,6 +77,23 @@ static void lazy_import_task(TPool* pool, void** args) {
     tb_linker_job_done(l);
 }
 
+static void add_lazy_sym(TB_Linker* l, TB_LinkerArchive* lib, const char* name, size_t length, size_t offset_index, size_t symbol_i) {
+    #if 0
+    // printf("SYMBOL %zu | %zu | %#x | %s\n", symbol_i, offset_index, lib->members[offset_index], name);
+    printf("        1 %s\n", name);
+    #endif
+
+    assert(offset_index < lib->member_count);
+    assert(lib->members[offset_index] < lib->header.file->size);
+    TB_LinkerSymbol* s = tb_linker_moar_mem(sizeof(TB_LinkerSymbol));
+    *s = (TB_LinkerSymbol){
+        .name   = { (const uint8_t*) name, length },
+        .tag    = TB_LINKER_SYMBOL_LAZY,
+        .lazy   = { NULL, lib, lib->members[offset_index] },
+    };
+    s = tb_linker_symbol_insert(l, s, true);
+}
+
 // static void process_lib_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj);
 static bool step_lib_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj, TB_Slice prefetch) {
     BCache_File* file = obj->file;
@@ -185,6 +202,7 @@ static bool step_lib_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj, T
             size_t string_head = lib->string_head;
             size_t string_tail = lib->string_tail;
             size_t second_size = lib->second_size;
+            size_t string_split = lib->string_split;
 
             size_t strtab_size = (lib->second_base + second_size) - lib->symbol_strtab;
             char* strtab = (char*) &lib->header.file->raw_map[lib->symbol_strtab];
@@ -195,7 +213,7 @@ static bool step_lib_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj, T
                 // Fetch ahead on the string table, the only reason we're even breaking it
                 // up into pieces is to allow avoid stalling all other workers and read requests
                 // while we wait for ours.
-                if (lib->string_split == string_tail || (string_tail != strtab_size && string_head >= string_tail)) {
+                if (string_split == string_tail || (string_tail != strtab_size && string_head >= string_tail)) {
                     size_t readahead = string_tail + LAZY_IMPORT_STRTAB_MUNCH;
                     if (readahead > strtab_size) {
                         readahead = strtab_size;
@@ -206,6 +224,7 @@ static bool step_lib_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj, T
                     lib->symbol_i    = symbol_i;
                     lib->string_head = string_head;
                     lib->string_tail = string_tail = readahead;
+                    lib->string_split = string_split;
                     lib->header.stage = 1;
 
                     // printf("READAHEAD %p %08zx %08zx\n", lib, string_head, readahead);
@@ -215,58 +234,39 @@ static bool step_lib_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj, T
                     cuikperf_region_start("chunk", NULL);
                 }
 
-                assert(string_head < strtab_size);
-                uint16_t offset_index = lib->symbols[symbol_i] - 1;
-                const char* name = &strtab[string_head];
-
                 size_t next;
-                if (lib->string_split) {
-                    next = ideally_fast_skip16(strtab, 1, lib->string_split, string_tail);
-                    lib->string_split = 0;
-                } else {
-                    next = ideally_fast_skip16(strtab, 1, string_head, string_tail);
+                if (string_split && symbol_i < lib->symbol_count && string_head != string_tail) {
+                    assert(string_head < strtab_size);
+                    uint16_t offset_index = lib->symbols[symbol_i] - 1;
+                    const char* name = &strtab[string_head];
+
+                    size_t next = ideally_fast_skip16(strtab, 1, lib->string_split, string_tail);
+                    if (string_tail != strtab_size && next == string_tail && strtab[next - 1] != 0) {
+                        string_split = next;
+                        continue;
+                    }
+
+                    add_lazy_sym(l, lib, name, (next - string_head) - 1, offset_index, symbol_i);
+                    symbol_i += 1, string_head = next, string_split = 0;
                 }
 
-                // check for split strings and insert it before properly continuing,
-                // technically you can run into an arbitrary count of these but
-                // it's unlikely you'll hit even 2 in a row.
-                if (string_tail != strtab_size && next == string_tail && strtab[next - 1] != 0) {
-                    lib->string_split = next;
-                    continue;
-                }
+                // Hot loop, insert symbols
+                while (symbol_i < lib->symbol_count && string_head != string_tail) {
+                    assert(string_head < strtab_size);
+                    uint16_t offset_index = lib->symbols[symbol_i] - 1;
+                    const char* name = &strtab[string_head];
+                    size_t next = ideally_fast_skip16(strtab, 1, string_head, string_tail);
 
-                #if 0
-                printf("SYMBOL %zu | %d | %d | %s\n", symbol_i, offset_index, lib->members[offset_index], name);
-                #endif
+                    // check for split strings and insert it before properly continuing,
+                    // technically you can run into an arbitrary count of these but
+                    // it's unlikely you'll hit even 2 in a row.
+                    if (string_tail != strtab_size && next == string_tail && strtab[next - 1] != 0) {
+                        string_split = next;
+                        break;
+                    }
 
-                if (!distribute) {
-                    assert(offset_index < lib->member_count);
-                    assert(lib->members[offset_index] < lib->header.file->size);
-
-                    TB_LinkerSymbol* s = tb_linker_moar_mem(sizeof(TB_LinkerSymbol));
-                    *s = (TB_LinkerSymbol){
-                        .name   = { (const uint8_t*) name, (next - string_head) - 1 },
-                        .tag    = TB_LINKER_SYMBOL_LAZY,
-                        .lazy   = { NULL, lib, lib->members[offset_index] },
-                    };
-
-                    #if 1
-                    s = tb_linker_symbol_insert(l, s, true);
-                    #endif
-
-                    uint64_t start = __rdtsc();
-                    lib->hashes += symhs_hash(s);
-                    lib->total_time += __rdtsc() - start;
-                }
-
-                symbol_i += 1, string_head = next;
-                if (distribute && symbol_i - lib->munch_start == LAZY_IMPORT_BATCH_SIZE) {
-                    void* args[3] = { lib, (void*) lib->munch_start, (void*) lib->munch_start_sym };
-                    l->jobs.count += 1;
-                    tb_linker_job_submit_N(l, lazy_import_task, 3, args);
-
-                    lib->munch_start = symbol_i;
-                    lib->munch_start_sym = string_head;
+                    add_lazy_sym(l, lib, name, (next - string_head) - 1, offset_index, symbol_i);
+                    symbol_i += 1, string_head = next;
                 }
             }
 
@@ -284,3 +284,6 @@ static bool step_lib_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj, T
     tb_todo();
 }
 
+// uint64_t start = __rdtsc();
+// lib->hashes += symhs_hash(s);
+// lib->total_time += __rdtsc() - start;

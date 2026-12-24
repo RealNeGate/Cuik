@@ -117,13 +117,15 @@ typedef struct TPool_Thread {
     TPool_IOQueue* io_submit;
     #endif
 
+    size_t stats_requested_size;
+    size_t stats_requests;
+
+    int inside_io;
+    _Atomic int io_pressure;
+
     uint64_t curr_submit_i;
     uint64_t last_submit_i;
     uint64_t last_submit_t;
-
-    // These are where completed I/O tasks go, other threads could steal from here.
-    TPool_Queue io_complete_lo;
-    TPool_Queue io_complete_hi;
 
     tpool_task_proc* last_run;
 } TPool_Thread;
@@ -271,60 +273,45 @@ void cuikperf_thread_stop(void);
 void cuikperf_region_start(const char* label, const char* extra);
 void cuikperf_region_end(void);
 
-static int WAKEUP_TOKEN;
-int _tpool_io_worker(void *ptr) {
-    TPool_Thread* current_thread = (TPool_Thread*) ptr;
-    tpool_current_thread_idx = current_thread->idx;
-    tpool_is_io_thread = true;
-    TPool *pool = current_thread->pool;
-
-    cuikperf_thread_start();
-    cuikperf_region_start("I/O", NULL);
-
-    const uint64_t top_bit = 1ull << 63ull;
-
+// Receive I/O jobs, generate new tasks
+bool tpool_process_cqes(TPool* pool, TPool_Thread* thread, int wait_res) {
     #ifdef CUIK_USE_URING
-    struct io_uring* ring = &current_thread->io_ring;
-    #else
-    TPool_IOQueue* queue = current_thread->io_submit;
-    #endif
+    struct io_uring* ring = &thread->io_ring;
+    if (wait_res == -4) {
+        return false;
+    } else if (wait_res == -ETIME) {
+        // if we timeout, we'll just process CQEs unless there is none
+        return false;
+    }
 
-    size_t stats_requests = 0;
-    size_t stats_requested_size = 0;
+    char buf[16];
+    snprintf(buf, 16, "%u", io_uring_cq_ready(ring));
 
-    int last_fd = 0;
-    uint64_t last_offset = 0;
+    cuikperf_region_start("I/O", buf);
+    if (wait_res < 0) {
+        printf("error: io_uring_wait_cqe!");
+        abort();
+    }
 
-    uint64_t t = 0;
-    while (pool->running) {
-        #ifdef CUIK_USE_URING
-        cuikperf_region_end();
+    bool result = false;
 
-        struct __kernel_timespec ts;
-        ts.tv_sec  = 0;
-        ts.tv_nsec = 1000000;
+    bool more;
+    size_t nr, n;
+    TPool_ReadReq reqs[64];
+    do {
+        n = 0, nr = 0;
+        more = false;
 
-        // consume and process all the I/O completion responses
+        // Unpack requests
+        unsigned int head;
         struct io_uring_cqe* cqe;
-        int ret = io_uring_wait_cqes(ring, &cqe, 8, &ts, NULL);
-        if (ret == -4) {
-            continue;
-        } else if (ret == -ETIME && cqe == NULL) {
-            // if we timeout, we'll just process CQEs unless there is none
-            continue;
-        }
-
-        cuikperf_region_start("I/O", NULL);
-        if (ret < 0) {
-            printf("error: io_uring_wait_cqe!");
-            abort();
-        }
-
-        int n = 0;
-        do {
-            if (io_uring_cqe_get_data(cqe) == &WAKEUP_TOKEN) {
+        io_uring_for_each_cqe(ring, head, cqe) {
+            if (n >= 64) {
+                more = true;
                 break;
             }
+
+            nr += io_uring_cqe_nr(cqe);
             if (cqe->res < 0) {
                 printf("error: io_uring_wait_cqe! %s\n", strerror(-cqe->res));
                 abort();
@@ -332,121 +319,46 @@ int _tpool_io_worker(void *ptr) {
 
             // completions come in out of order, so we track a bitmap
             // rather than a queue like the pread impl.
-            TPool_ReadReq req;
+            TPool_ReadReq* req = &reqs[n++];
             TPool_ReadReq* src = io_uring_cqe_get_data(cqe);
-            size_t req_i = src - current_thread->entries;
+            size_t req_i = src - thread->entries;
             assert(req_i < POOL_IO_DEPTH);
-            memcpy(&req, src, sizeof(req));
-
-            #if 0
-            printf("  COMP %d:%zx:%zd (%p %zu %d %d)\n", req.fd, req.offset / 4096, req.size / 4096, cqe, req_i, cqe->res, cqe->flags);
-            if (req.fd != last_fd || req.offset != last_offset) {
-                last_offset = req.offset;
-                last_fd = req.fd;
-            } else {
-                __builtin_debugtrap();
-            }
-            #endif
+            memcpy(req, src, sizeof(TPool_ReadReq));
 
             // free up slot now
-            current_thread->used_entries[req_i / 64] &= ~(1ull << (req_i % 64));
-            stats_requested_size += req.size, stats_requests += 1;
+            thread->used_entries[req_i / 64] &= ~(1ull << (req_i % 64));
 
-            /* cuikperf_region_start("madvise", NULL);
-            madvise(req.data, req.size, MADV_POPULATE_READ);
-            int res = mprotect(req.data, req.size, PROT_READ);
-            cuikperf_region_end(); */
-
-            // I/O response
-            req.do_work(pool, &req);
-            io_uring_cqe_seen(ring, cqe);
-            n++;
-        } while (io_uring_peek_cqe(ring, &cqe) == 0);
-
-        current_thread->io_stat_head += n;
-        #else
-        // wait for new requests
-        uint64_t h = queue->io_head;
-        while (h == t) {
-            // refresh cache
-            t = queue->io_tail;
-            if (h == t) {
-                // CAS to set the sleep bit on, if we succeed then we
-                // sleep, if we fail work must've just been inserted.
-                if (TPOOL_CAS_STRONG(&queue->io_tail, &t, t | top_bit)) {
-                    cuikperf_region_end();
-                    futex_wait(&queue->io_tail, t);
-                    cuikperf_region_start("I/O", NULL);
-
-                    // update tail to unflip the sleep bit
-                    t = atomic_fetch_xor(&queue->io_tail, top_bit) ^ top_bit;
-                    assert((t & top_bit) == 0);
-                }
-            }
-
-            if (pool->running == 0) {
-                goto done;
-            }
+            thread->stats_requested_size += req->size;
+            thread->stats_requests += 1;
+            // printf("  COMP %d %zu %zu %zu\n", req->fd, req->offset, req->size, req_i);
         }
 
-        // wait for reads to finish
-        #if 0
-        cuikperf_region_start("touch", NULL);
-        TPool_ReadReq req = queue->entries[h % POOL_IO_DEPTH];
-        int res = mprotect(req.data, req.size, PROT_READ);
-        volatile char* ptr = req.data;
-        for (size_t i = 0; i < req.size; i += 4096) {
-            int x = ptr[i];
+        if (nr > 0) {
+            // Advance
+            io_uring_cq_advance(ring, nr);
+            thread->io_pressure -= n;
+            result = true;
+
+            // Follow through on callbacks
+            thread->inside_io++;
+            FOR_N(i, 0, n) {
+                reqs[i].do_work(pool, &reqs[i]);
+                thread->io_stat_head++;
+            }
+            thread->inside_io--;
         }
-        stats_requested_size += req.size, stats_requests += 1;
-        cuikperf_region_end();
-        #else
-        TPool_ReadReq req = queue->entries[h % POOL_IO_DEPTH];
+    } while (more);
 
-        char desc[16];
-        snprintf(desc, 16, "%zu", req.size / 4096);
-        cuikperf_region_start("pread", desc);
-        // int res = mprotect(req.data, req.size, PROT_READ | PROT_WRITE);
-
-        // necessary for O_DIRECT
-        assert((((uintptr_t) req.data) & 0xFFF) == 0);
-        assert(((req.offset) & 0xFFF) == 0);
-        assert(((req.size) & 0xFFF) == 0);
-
-        ssize_t count = pread(req.fd, req.data, req.size, req.offset);
-        assert(count > 0);
-
-        stats_requested_size += req.size, stats_requests += 1;
-        cuikperf_region_end();
-        #endif
-
-        queue->io_head += 1;
-        futex_signal(&queue->io_head);
-
-        // Ideally the user understands that this is for
-        // very low latency responses so they shouldn't block
-        // it up for long.
-        req.do_work(pool, &req);
-        #endif
-    }
-    done:
-    // printf("STATS %.3f MiB | %zu\n", stats_requested_size / (1024.0f * 1024.0f), stats_requests);
     cuikperf_region_end();
-    cuikperf_thread_stop();
-    return 0;
+    return result;
+    #endif
 }
 
 static size_t estimate_io_load(TPool_Thread* current_thread) {
     #ifdef CUIK_USE_URING
     return current_thread->io_stat_tail - current_thread->io_stat_head;
     #else
-    if (current_thread->io_submit == NULL) {
-        return 0;
-    }
-
-    const uint64_t top_bit = 1ull << 63ull;
-    uint64_t next_t = current_thread->io_submit->io_tail & ~top_bit;
-    return next_t - current_thread->io_submit->io_head;
+    return current_thread->io_pressure;
     #endif
 }
 
@@ -456,19 +368,24 @@ static void try_submit_io(TPool* pool, TPool_Thread* thread, bool force) {
         uint64_t t = cuik_time_in_nanos();
         uint64_t elapsed = t - thread->last_submit_t;
 
-        int z = thread->curr_submit_i - thread->last_submit_i;
-        if (z > (POOL_IO_DEPTH * 2) / 3) {
+        int z = estimate_io_load(thread);
+        if (z > (POOL_IO_DEPTH * 1) / 2) {
             force = true;
         }
 
-        if ((elapsed > 100000 || force) && thread->curr_submit_i != thread->last_submit_i) {
-            // printf("FORCE? %ld %ld %ld\n", elapsed, t, thread->last_submit_t);
-            cuikperf_region_start("uring_submit", NULL);
+        if ((elapsed > 500000 || force) && thread->curr_submit_i != thread->last_submit_i) {
+            char buf[16];
+            snprintf(buf, 16, "%d", thread->io_pressure);
+            cuikperf_region_start("uring_submit", buf);
 
             // assert(z < 512);
             // histo[z] += 1;
 
             io_uring_submit(&thread->io_ring);
+            if (thread->inside_io < 1 && io_uring_cq_ready(&thread->io_ring) > 64) {
+                tpool_process_cqes(pool, thread, 0);
+            }
+
             thread->last_submit_t = t;
             thread->last_submit_i = thread->curr_submit_i;
             // printf("SUBMIT!!!\n");
@@ -486,19 +403,24 @@ void tpool_io_sync(TPool* pool) {
     if (thread->has_pair) {
         uint64_t t = cuik_time_in_nanos();
         uint64_t elapsed = t - thread->last_submit_t;
-        int z = thread->curr_submit_i - thread->last_submit_i;
 
-        if (thread->curr_submit_i != thread->last_submit_i) {
-            cuikperf_region_start("uring_submit", NULL);
+        int curr = thread->curr_submit_i;
+        if (curr != thread->last_submit_i) {
+            char buf[16];
+            snprintf(buf, 16, "%d", thread->io_pressure);
+            cuikperf_region_start("uring_submit", buf);
 
-            // io_uring_submit_and_wait(&thread->io_ring, 1);
-            // assert(z < 512);
-            // histo[z] += 1;
+            int ret = io_uring_submit_and_wait(&thread->io_ring, 1);
+            tpool_process_cqes(pool, thread, ret);
 
-            io_uring_submit(&thread->io_ring);
             thread->last_submit_t = t;
-            thread->last_submit_i = thread->curr_submit_i;
+            thread->last_submit_i = curr;
             cuikperf_region_end();
+        } else {
+            struct io_uring_cqe* cqe;
+            if (io_uring_peek_cqe(&thread->io_ring, &cqe) == 0) {
+                tpool_process_cqes(pool, thread, 0);
+            }
         }
     }
     #endif
@@ -507,28 +429,7 @@ void tpool_io_sync(TPool* pool) {
 bool tpool_is_high_io_load(TPool* pool) {
     TPool_Thread* thread = &pool->threads[tpool_current_thread_idx];
     uint64_t est = estimate_io_load(thread);
-    return est > (POOL_IO_DEPTH * 90) / 100;
-}
-
-static int grab_tasks(TPool* pool, TPool_Thread* current_thread, TPool_Queue* queue, TPool_Queue* io_comp, size_t n) {
-    TPool_Task task;
-    size_t old_finished;
-    size_t finished_tasks = 0;
-    do {
-        old_finished = finished_tasks;
-
-        if (_tpool_queue_take(queue, &task) == GRAB_SUCCESS) {
-            task.do_work(pool, task.args);
-            finished_tasks += 1;
-        }
-
-        if (_tpool_queue_steal(io_comp, &task) == GRAB_SUCCESS) {
-            task.do_work(pool, task.args);
-            finished_tasks += 1;
-        }
-    } while (finished_tasks < n && old_finished != finished_tasks);
-
-    return finished_tasks;
+    return est > (POOL_IO_DEPTH * 1) / 6;
 }
 
 static void issue_load(TPool* pool, TPool_Thread* current_thread) {
@@ -537,45 +438,46 @@ static void issue_load(TPool* pool, TPool_Thread* current_thread) {
         return;
     }
 
+    #ifdef CUIK_USE_URING
+    struct io_uring_cqe* cqe;
+    #endif
+
     int64_t tasks_left = TPOOL_LOAD(pool->tasks_left);
-    bool overloaded = false;
 
     TPool_Task task;
-    size_t old_finished;
     size_t finished_tasks = 0;
 
-    int saturate = 0;
+    bool retry;
     do {
-        old_finished = finished_tasks;
+        retry = false;
 
-        // I/O completion tasks go into two queues, one is for short-lived tasks which are
-        // likely to spawn more I/O jobs. These should run first, the other camp is
-        // longer-lived tasks which should wait until I/O is saturated.
-        //
-        // If the I/O thread is currently backed up, don't run high priority tasks
-        // since those are meant to issue more requests.
-        uint64_t est = estimate_io_load(current_thread);
-        bool now_overloaded = est > (POOL_IO_DEPTH * 1) / 4;
+        // Process CQEs, can produce more work
+        #ifdef CUIK_USE_URING
+        if (current_thread->has_pair) {
+            uint64_t overload = 64; // (POOL_IO_DEPTH * 2) / 3;
+            while (_tpool_queue_take(&current_thread->queue_lo, &task) == GRAB_SUCCESS) {
+                task.do_work(pool, task.args);
+                finished_tasks += 1;
 
-        if (overloaded != now_overloaded) {
-            if (overloaded) {
-                // cuikperf_region_end();
+                unsigned ready = io_uring_cq_ready(&current_thread->io_ring);
+                if (ready >= overload) {
+                    tpool_process_cqes(pool, current_thread, 0);
+                }
             }
-            overloaded = now_overloaded;
-            if (overloaded) {
-                // char str[32];
-                // snprintf(str, 32, "%ld", est);
-                // cuikperf_region_start("overloaded", str);
+
+            size_t batch_count = io_uring_peek_batch_cqe(&current_thread->io_ring, &cqe, 1);
+            if (batch_count > 0) {
+                retry = tpool_process_cqes(pool, current_thread, 0);
+            }
+        } else
+        #endif
+        {
+            while (_tpool_queue_take(&current_thread->queue_lo, &task) == GRAB_SUCCESS) {
+                task.do_work(pool, task.args);
+                finished_tasks += 1;
             }
         }
-
-        if (!overloaded) {
-            finished_tasks += grab_tasks(pool, current_thread, &current_thread->queue_hi, &current_thread->io_complete_hi, 32);
-            finished_tasks += grab_tasks(pool, current_thread, &current_thread->queue_lo, &current_thread->io_complete_lo, 16);
-        } else {
-            finished_tasks += grab_tasks(pool, current_thread, &current_thread->queue_lo, &current_thread->io_complete_lo, 32);
-        }
-    } while (old_finished != finished_tasks);
+    } while (retry);
 
     if (finished_tasks > 0) {
         tasks_left = atomic_fetch_sub(&pool->tasks_left, finished_tasks) - finished_tasks;
@@ -584,10 +486,6 @@ static void issue_load(TPool* pool, TPool_Thread* current_thread) {
         if (tasks_left == 0) {
             futex_signal(&pool->tasks_left);
         }
-    }
-
-    if (overloaded) {
-        // cuikperf_region_end();
     }
 
     // If there's still work somewhere and we don't have it, steal it.
@@ -610,23 +508,8 @@ static void issue_load(TPool* pool, TPool_Thread* current_thread) {
                 TPool_Task task;
                 int ret;
 
-                ret = _tpool_queue_steal(&thread->queue_hi, &task);
+                ret = _tpool_queue_steal(&thread->queue_lo, &task);
                 dirty |= (ret == GRAB_FAILED);
-
-                if (ret == GRAB_FAILED || ret == GRAB_EMPTY) {
-                    ret = _tpool_queue_steal(&thread->queue_lo, &task);
-                    dirty |= (ret == GRAB_FAILED);
-                }
-
-                if (ret == GRAB_FAILED || ret == GRAB_EMPTY) {
-                    ret = _tpool_queue_steal(&thread->io_complete_hi, &task);
-                    dirty |= (ret == GRAB_FAILED);
-                }
-
-                if (ret == GRAB_FAILED || ret == GRAB_EMPTY) {
-                    ret = _tpool_queue_steal(&thread->io_complete_lo, &task);
-                    dirty |= (ret == GRAB_FAILED);
-                }
 
                 // fail twice? we'll try to find another thread, it might
                 // make sense to prioritize certain thread scan orderings
@@ -648,6 +531,16 @@ static void issue_load(TPool* pool, TPool_Thread* current_thread) {
     }
 
     try_submit_io(pool, current_thread, true);
+
+    if (current_thread->has_pair) {
+        struct __kernel_timespec ts;
+        ts.tv_sec  = 0;
+        ts.tv_nsec = 10000;
+
+        // consume and process all the I/O completion responses
+        int ret = io_uring_wait_cqes(&current_thread->io_ring, &cqe, 8, &ts, NULL);
+        tpool_process_cqes(pool, current_thread, ret);
+    }
 }
 
 int _tpool_worker(void *ptr) {
@@ -671,9 +564,9 @@ int _tpool_worker(void *ptr) {
         int32_t state = TPOOL_LOAD(pool->tasks_available);
         if (!pool->running) { break; }
 
-        pool->sleeping_tasks |= 1ull << (tpool_current_thread_idx % 64ull);
+        // pool->sleeping_tasks |= 1ull << (tpool_current_thread_idx % 64ull);
         // cuikperf_region_end();
-        futex_wait(&pool->tasks_available, state);
+        // futex_wait(&pool->tasks_available, state);
         // cuikperf_region_start("Worker", NULL);
     }
     cuikperf_region_end();
@@ -690,8 +583,6 @@ static void tpool_init_io(TPool* pool, TPool_Thread* thread) {
     // lazy init of I/O thread
     if (!thread->has_pair) {
         thread->has_pair = true;
-        thread->io_complete_lo = tpool_queue_make(64);
-        thread->io_complete_hi = tpool_queue_make(64);
 
         #ifdef CUIK_USE_URING
         int ret = io_uring_queue_init(POOL_IO_DEPTH, &thread->io_ring, IORING_FEAT_NODROP);
@@ -700,8 +591,6 @@ static void tpool_init_io(TPool* pool, TPool_Thread* thread) {
         thread->io_submit = cuik_aligned_alloc(sizeof(TPool_IOQueue), alignof(TPool_IOQueue));
         memset(thread->io_submit, 0, sizeof(TPool_IOQueue));
         #endif
-
-        thrd_create(&thread->pair_thread, _tpool_io_worker, thread);
     }
 }
 
@@ -737,7 +626,8 @@ void tpool_io_read(TPool* pool, int fd, size_t offset, size_t size, void* data, 
             i++;
             if (i == POOL_IO_DEPTH / 64) {
                 if (!b) cuikperf_region_start("slot_pressure", NULL);
-                io_uring_submit_and_wait(ring, 1);
+                int ret = io_uring_submit_and_wait(ring, 1);
+                tpool_process_cqes(pool, thread, ret);
                 i = 0;
                 b = true;
             }
@@ -752,10 +642,13 @@ void tpool_io_read(TPool* pool, int fd, size_t offset, size_t size, void* data, 
         uint64_t free_i = __builtin_ffsll(~curr) - 1;
         uint64_t next   = curr | (1ull << free_i);
         if (atomic_compare_exchange_strong(&thread->used_entries[i], &curr, next)) {
+            thread->io_pressure++;
+
             struct io_uring_sqe* sqe = io_uring_get_sqe(ring);
             while (sqe == NULL) {
                 cuikperf_region_start("sqe_pressure", NULL);
-                io_uring_submit_and_wait(ring, 1);
+                int ret = io_uring_submit_and_wait(ring, 1);
+                tpool_process_cqes(pool, thread, ret);
                 sqe = io_uring_get_sqe(ring);
                 cuikperf_region_end();
             }
@@ -763,6 +656,7 @@ void tpool_io_read(TPool* pool, int fd, size_t offset, size_t size, void* data, 
             assert(free_i < 64);
             free_i += i*64;
 
+            // printf("  READ %d %zu %zu %zu\n", fd, offset, size, free_i);
             thread->entries[free_i] = (TPool_ReadReq){ fd, offset, size, data, fn, { arg0, arg1, arg2 } };
             atomic_thread_fence(memory_order_release);
 
@@ -816,22 +710,19 @@ void tpool_io_read(TPool* pool, int fd, size_t offset, size_t size, void* data, 
 void tpool_add_task(TPool *pool, bool hi_prio, tpool_task_proc* fn, void* val) {
     assert(tpool_is_pool_thread);
     TPool_Thread *current_thread = &pool->threads[tpool_current_thread_idx];
-    TPool_Queue* queue = hi_prio ? &current_thread->queue_hi : &current_thread->queue_lo;
+    TPool_Queue* queue = &current_thread->queue_lo;
     _tpool_queue_push(pool, queue, fn, 1, &val);
 }
 
 void tpool_add_task2(TPool *pool, bool hi_prio, tpool_task_proc* fn, int arg_count, void** args) {
     assert(tpool_is_pool_thread);
     TPool_Thread *current_thread = &pool->threads[tpool_current_thread_idx];
-    TPool_Queue* queue = hi_prio ? &current_thread->queue_hi : &current_thread->queue_lo;
+    TPool_Queue* queue = &current_thread->queue_lo;
     _tpool_queue_push(pool, queue, fn, arg_count, args);
 }
 
 void tpool_io_forward(TPool *pool, bool hi_prio, tpool_task_proc* fn, int arg_count, void** args) {
-    assert(tpool_is_io_thread);
-    TPool_Thread *current_thread = &pool->threads[tpool_current_thread_idx];
-    TPool_Queue* queue = hi_prio ? &current_thread->io_complete_hi : &current_thread->io_complete_lo;
-    _tpool_queue_push(pool, queue, fn, arg_count, args);
+    assert(0);
 }
 
 void tpool_wait_for_jobs(TPool *pool, Futex* done, Futex* count) {
@@ -924,17 +815,7 @@ void tpool_destroy(TPool *pool) {
 
     pool->running = false;
     for (int i = 0; i < pool->thread_count; i++) {
-        #ifdef CUIK_USE_URING
-        if (pool->threads[i].has_pair) {
-            struct io_uring* ring = &pool->threads[i].io_ring;
-            struct io_uring_sqe *sqe = io_uring_get_sqe(ring);
-            if (sqe != NULL) {
-                io_uring_prep_nop(sqe);
-                io_uring_sqe_set_data(sqe, &WAKEUP_TOKEN);
-                io_uring_submit(ring);
-            }
-        }
-        #else
+        #ifndef CUIK_USE_URING
         if (pool->threads[i].has_pair) {
             pool->threads[i].io_submit->io_tail = -1;
             futex_signal(&pool->threads[i].io_submit->io_tail);
@@ -945,16 +826,10 @@ void tpool_destroy(TPool *pool) {
         TPOOL_ATOMIC_FUTEX_INC(pool->tasks_available);
         futex_broadcast(&pool->tasks_available);
         thrd_join(pool->threads[i].thread, NULL);
-        if (pool->threads[i].has_pair) {
-            thrd_join(pool->threads[i].pair_thread, NULL);
-        }
-    }
-    if (pool->threads[0].has_pair) {
-        thrd_join(pool->threads[0].pair_thread, NULL);
     }
     for (int i = 0; i < pool->thread_count; i++) {
-        tpool_queue_delete(&pool->threads[i].queue_hi);
         tpool_queue_delete(&pool->threads[i].queue_lo);
+        printf("STATS %.3f MiB | %zu\n", pool->threads[i].stats_requested_size / (1024.0f * 1024.0f), pool->threads[i].stats_requests);
     }
 
     /* for (int i = 0; i < 512; i++) {

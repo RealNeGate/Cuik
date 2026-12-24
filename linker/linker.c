@@ -256,6 +256,16 @@ static void bcache_job_unlock(BCache_Job* job) {
 
 static _Atomic int track_a, track_b, track_c;
 
+void bcache_job_forward(TPool* pool, void** args) {
+    TB_Linker* l    = args[0];
+    BCache_Job* job = args[1];
+
+    tb_linker_worker_init(l);
+    if (job->fn(l, job, job->arg)) {
+        tb_linker_job_done(l);
+    }
+}
+
 static bool bcache_job_notify(TB_Linker* l, BCache_Job* job, size_t row_i, size_t snoop_slot, bool io_thread);
 static void bcache_block_response(TPool* pool, TPool_ReadReq* req) {
     cuikperf_region_start("resp", NULL);
@@ -280,12 +290,15 @@ static void bcache_block_response(TPool* pool, TPool_ReadReq* req) {
         assert(first + i < BCACHE_MAX_SNOOPERS);
         BCache_Job* k = l->bcache.entries[first + i];
         if (k != NULL && k->file == file) {
-            bcache_job_notify(l, k, row_i, first + i, true);
+            if (bcache_job_notify(l, k, row_i, first + i, true)) {
+                void* args[2] = { l, k };
+                tpool_add_task2(l->jobs.pool, false, bcache_job_forward, 2, args);
+            }
         }
     }
 
-    cuikperf_region_end();
     tb_linker_job_done(l);
+    cuikperf_region_end();
 }
 
 static void bcache_issue_raw_read2(TB_Linker* l, BCache_File* file, uint32_t first_block, uint32_t last_block, bool prefetch) {
@@ -311,8 +324,8 @@ static void bcache_issue_raw_read2(TB_Linker* l, BCache_File* file, uint32_t fir
                 while (fresh) {
                     size_t j = __builtin_ffsll(fresh) - 1;
                     size_t width = fresh == UINT64_MAX ? 64 : __builtin_ffsll(~(fresh >> j)) - 1;
-                    if (width > 8) {
-                        width = 8;
+                    if (width > 64) {
+                        width = 64;
                     }
 
                     uint64_t block = i*64 + j;
@@ -375,30 +388,6 @@ static int bcache_issue_raw_read(TB_Linker* l, BCache_Job* job, uint32_t first_b
     return slot;
 }
 
-static void bcache_job_forward(TPool* pool, void** args) {
-    TB_Linker* l    = args[0];
-    BCache_Job* job = args[1];
-
-    tb_linker_worker_init(l);
-    if (job->fn(l, job, job->arg)) {
-        tb_linker_job_done(l);
-    }
-}
-
-static void bcache_notify_forward(TPool* pool, void** args) {
-    TB_Linker* l    = args[0];
-    BCache_Job* job = args[1];
-
-    uint32_t head = job->wait.head;
-    uint32_t tail = job->wait.tail;
-    size_t snoop_slot = bcache_issue_raw_read(l, job, head, tail);
-    if (bcache_job_notify(l, job, head / 64, snoop_slot, false)) {
-        if (job->fn(l, job, job->arg)) {
-            tb_linker_job_done(l);
-        }
-    }
-}
-
 // must be called with the job lock already held
 static bool bcache_job_notify(TB_Linker* l, BCache_Job* job, size_t row_i, size_t snoop_slot, bool io_thread) {
     for (;;) {
@@ -440,32 +429,20 @@ static bool bcache_job_notify(TB_Linker* l, BCache_Job* job, size_t row_i, size_
             // printf("NOTIFY %p\n", job->arg);
             // track_b++;
 
-            void* args[2] = { l, job };
-            if (io_thread) {
-                uint64_t read_end = cuik_time_in_nanos();
-                if (0 && job->read_start) {
-                    char str[32];
-                    snprintf(str, 32, "read%d", delta);
+            uint64_t read_end = cuik_time_in_nanos();
+            if (0 && job->read_start) {
+                char str[32];
+                snprintf(str, 32, "read%d", delta);
 
-                    cuikperf_region_start3(str, 1000 + job->id, job->read_start);
-                    cuikperf_region_end3(1000 + job->id, read_end);
-                }
-
-                tpool_io_forward(l->jobs.pool, false, bcache_job_forward, 2, args);
+                cuikperf_region_start3(str, 1000 + job->id, job->read_start);
+                cuikperf_region_end3(1000 + job->id, read_end);
             }
             return true;
         } else {
-            // The I/O response cannot directly produce IO requests, we'll forward
-            // to a worker which can as a high prio task.
-            if (io_thread) {
-                void* args[2] = { l, job };
-                tpool_io_forward(l->jobs.pool, false, bcache_notify_forward, 2, args);
-                return false;
-            } else {
-                // If we're doing a big read then this is the time to re-install
-                // a new snoop row.
-                snoop_slot = bcache_issue_raw_read(l, job, head, tail);
-            }
+            // If we're doing a big read then this is the time to re-install
+            // a new snoop row.
+            snoop_slot = bcache_issue_raw_read(l, job, head, tail);
+            row_i = job->wait.snoop_row;
         }
     }
 }
@@ -486,7 +463,7 @@ bool tb_linker_input_fn(TB_Linker* l, BCache_Job* job, void* arg) {
 
     TB_Slice name = tb_linker_get_base_name(obj->name);
 
-    #if 0
+    #if 1
     char foo[256];
     int n = snprintf(foo, 256, "step: %.*s", (int) name.length, name.data);
     foo[255] = 0;
@@ -505,6 +482,30 @@ bool tb_linker_input_fn(TB_Linker* l, BCache_Job* job, void* arg) {
     cuikperf_region_end();
 
     return done;
+}
+
+static bool bcache_read_defer(TB_Linker* l, BCache_Job* job, void* arg) {
+    TB_LinkerObject* obj = arg;
+    size_t limit = obj->offset + PREFETCH_BLOCK_SIZE;
+    if (limit > obj->file->size) {
+        limit = obj->file->size;
+    }
+    assert(obj->offset < limit);
+    size_t size = limit - obj->offset;
+
+    char aaa[16];
+    snprintf(aaa, 16, "%zu", size);
+    cuikperf_region_start("defer_read", aaa);
+
+    if (!tb_linker_job_read_FAST(l, job, obj->offset, size, NULL)) {
+        cuikperf_region_end();
+        return false;
+    }
+
+    job->fn = tb_linker_input_fn;
+    bool d = job->fn(l, job, job->arg);
+    cuikperf_region_end();
+    return d;
 }
 
 // Begin job in an idle state
@@ -621,7 +622,7 @@ bool tb_linker_job_read_FAST(TB_Linker* l, BCache_Job* job, size_t offset, size_
 
         // When do we prefetch
         if (last_block >= job->lookahead_index) {
-            job->readahead_dist *= 2;
+            job->readahead_dist *= 4;
             if (job->readahead_dist > LINKER_MAX_READAHEAD) {
                 job->readahead_dist = LINKER_MAX_READAHEAD;
             }
@@ -700,19 +701,31 @@ void tb_linker_job_file(BCache_Job* job, BCache_File* file) {
     job->file = file;
 }
 
+/* if (tpool_is_high_io_load(l->jobs.pool)) {
+tpool_io_sync(l->jobs.pool);
+} */
+
 void tb_linker_issue_prefetch(TB_Linker* l, TB_LinkerObject* obj) {
-    BCache_Job* job = tb_linker_job_new(l, obj->file, tb_linker_input_fn, obj, 0);
+    // If there's too much stuff in motion, just push to worker and queue IO later
+    if (0 && tpool_is_high_io_load(l->jobs.pool)) {
+        BCache_Job* job = tb_linker_job_new(l, obj->file, bcache_read_defer, obj, 0);
 
-    size_t limit = obj->offset + PREFETCH_BLOCK_SIZE;
-    if (limit > obj->file->size) {
-        limit = obj->file->size;
-    }
-    assert(obj->offset < limit);
-
-    size_t size = limit - obj->offset;
-    if (tb_linker_job_read_FAST(l, job, obj->offset, size, NULL)) {
         void* args[2] = { l, job };
         tpool_add_task2(l->jobs.pool, false, bcache_job_forward, 2, args);
+    } else {
+        BCache_Job* job = tb_linker_job_new(l, obj->file, tb_linker_input_fn, obj, 0);
+
+        size_t limit = obj->offset + PREFETCH_BLOCK_SIZE;
+        if (limit > obj->file->size) {
+            limit = obj->file->size;
+        }
+        assert(obj->offset < limit);
+
+        size_t size = limit - obj->offset;
+        if (tb_linker_job_read_FAST(l, job, obj->offset, size, NULL)) {
+            void* args[2] = { l, job };
+            tpool_add_task2(l->jobs.pool, false, bcache_job_forward, 2, args);
+        }
     }
 }
 
@@ -754,7 +767,10 @@ void tb_linker_job_done(TB_Linker* l) {
     if (l->jobs.pool != NULL) {
         int old = ++l->jobs.done;
         assert(old <= l->jobs.count);
-        futex_signal(&l->jobs.done);
+
+        if (old == l->jobs.count) {
+            futex_signal(&l->jobs.done);
+        }
     }
 }
 
@@ -771,7 +787,7 @@ TB_Linker* tb_linker_create(TB_ExecutableType exe, TB_Arch arch, TPool* tp) {
 
     CUIK_TIMED_BLOCK("Alloc tables") {
         l->symbols  = nbhm_alloc(1000000);
-        // l->symbols  = nbhm_alloc(32768);
+        // l->symbols  = nbhm_alloc(1000);
         l->sections = nbhs_alloc(16);
         l->imports  = nbhs_alloc(256);
         l->libs     = nbhs_alloc(32);
@@ -840,7 +856,7 @@ void tb_linker_print_map(TB_Linker* l) {
     DynArray(TB_LinkerSymbol*) symbols = NULL;
     NBHM_FOR(e, &l->symbols) {
         TB_LinkerSymbol* sym = tb_linker_root_symbol(l, e.v);
-        if ((sym->tag == TB_LINKER_SYMBOL_NORMAL) && (sym->normal.piece->flags & TB_LINKER_PIECE_LIVE)) {
+        if ((sym->tag == TB_LINKER_SYMBOL_NORMAL || sym->tag == TB_LINKER_SYMBOL_COMDAT) && (sym->normal.piece->flags & TB_LINKER_PIECE_LIVE)) {
             dyn_array_put(symbols, sym);
         }
     }
@@ -855,7 +871,7 @@ void tb_linker_print_map(TB_Linker* l) {
 
         uint32_t secidx = 0;
         uint32_t secrel = 0;
-        if (sym->tag == TB_LINKER_SYMBOL_NORMAL && sym->normal.piece->parent->segment) {
+        if ((sym->tag == TB_LINKER_SYMBOL_NORMAL || sym->tag == TB_LINKER_SYMBOL_COMDAT) && sym->normal.piece->parent->segment) {
             secidx = sym->normal.piece->parent->segment->number;
             secrel = sym->normal.piece->offset + sym->normal.piece->parent->offset + sym->normal.secrel;
         } else if (sym->tag == TB_LINKER_SYMBOL_IMPORT) {
@@ -865,7 +881,7 @@ void tb_linker_print_map(TB_Linker* l) {
         int len = printf(" %04"PRIx32":%08"PRIx32"       %.*s", secidx, secrel, (int) sym->name.length, sym->name.data);
         // add padding
         printf("%*s", len < 80 ? 80 - len : 1, "");
-        if (sym->tag == TB_LINKER_SYMBOL_NORMAL) {
+        if (sym->tag == TB_LINKER_SYMBOL_NORMAL || sym->tag == TB_LINKER_SYMBOL_COMDAT) {
             print_name(sym->normal.piece->obj->name);
             printf(" (%#"PRIx64")", sym->normal.piece->order);
         } else if (sym->tag == TB_LINKER_SYMBOL_IMPORT) {
@@ -1124,9 +1140,9 @@ void tb_linker_complete_appends(TB_Linker* l) {
     } while (repeat);
     cuikperf_region_end();
 
-    /*FOR_N(i, 0, 1000) {
+    /* FOR_N(i, 0, 1000) {
     printf("%zu;%d;%d\n", i, histo1[i], histo2[i]);
-    }*/
+    } */
 }
 
 void tb_linker_destroy(TB_Linker* l) {
@@ -1134,7 +1150,7 @@ void tb_linker_destroy(TB_Linker* l) {
 }
 
 TB_LinkerSectionPiece* tb_linker_get_piece(TB_Linker* l, TB_LinkerSymbol* restrict sym) {
-    if (sym && (sym->tag == TB_LINKER_SYMBOL_NORMAL || sym->tag == TB_LINKER_SYMBOL_TB)) {
+    if (sym && (sym->tag == TB_LINKER_SYMBOL_NORMAL || sym->tag == TB_LINKER_SYMBOL_COMDAT || sym->tag == TB_LINKER_SYMBOL_TB)) {
         return sym->normal.piece;
     }
 
@@ -1161,11 +1177,11 @@ uint64_t tb__get_symbol_rva(TB_LinkerSymbol* sym) {
     }
 
     // normal or TB
-    assert(sym->tag == TB_LINKER_SYMBOL_NORMAL || sym->tag == TB_LINKER_SYMBOL_TB);
+    assert(sym->tag == TB_LINKER_SYMBOL_NORMAL || sym->tag == TB_LINKER_SYMBOL_COMDAT || sym->tag == TB_LINKER_SYMBOL_TB);
     TB_LinkerSectionPiece* piece = sym->normal.piece;
 
     uint32_t rva = piece->parent->segment->address + piece->parent->offset + piece->offset;
-    if (sym->tag == TB_LINKER_SYMBOL_NORMAL) {
+    if (sym->tag == TB_LINKER_SYMBOL_NORMAL || sym->tag == TB_LINKER_SYMBOL_COMDAT) {
         return rva + sym->normal.secrel;
     }
 
@@ -1236,11 +1252,13 @@ TB_LinkerSymbol* tb_linker_root_symbol(TB_Linker* l, TB_LinkerSymbol* sym) {
     }
 
     if (path_length > 1) {
+        cuikperf_region_start("compress", NULL);
         // path compression
         while (next = atomic_load_explicit(&base->root, memory_order_acquire), next) {
             atomic_store_explicit(&base->root, sym, memory_order_release);
             base = next;
         }
+        cuikperf_region_end();
     }
     #else
     TB_LinkerSymbol* root = atomic_load_explicit(&sym->root, memory_order_acquire);
@@ -1274,7 +1292,7 @@ TB_LinkerSection* tb_linker_find_or_create_section(TB_Linker* l, size_t name_len
 }
 
 TB_LinkerSectionPiece* tb_linker_append_piece(TB_LinkerSection* section, int kind, size_t size, TB_LinkerObject* obj) {
-    cuikperf_region_start("L", NULL);
+    // cuikperf_region_start("L", NULL);
     TB_LinkerSectionPiece* piece = tb_linker_moar_mem(sizeof(TB_LinkerSectionPiece));
     *piece = (TB_LinkerSectionPiece){
         .kind   = kind,
@@ -1282,7 +1300,7 @@ TB_LinkerSectionPiece* tb_linker_append_piece(TB_LinkerSection* section, int kin
         .obj    = obj,
         .size   = size,
     };
-    cuikperf_region_end();
+    // cuikperf_region_end();
 
     atomic_fetch_add(&section->piece_count, 1);
 
@@ -1364,6 +1382,7 @@ void tb_linker_symbol_weak(TB_Linker* l, TB_LinkerSymbol* sym, TB_LinkerSymbol* 
 static const char* tag_name(int tag) {
     switch (tag) {
         case TB_LINKER_SYMBOL_UNKNOWN: return "unknown";
+        case TB_LINKER_SYMBOL_COMDAT: return "comdat";
         case TB_LINKER_SYMBOL_NORMAL: return "normal";
         case TB_LINKER_SYMBOL_LAZY: return "lazy";
         case TB_LINKER_SYMBOL_IMPORT: return "import";
@@ -1388,66 +1407,65 @@ static bool tb_linker_symbol_merge(TB_Linker* l, TB_LinkerSymbol* a, TB_LinkerSy
         printf("\n");
     }
 
-    if (a->tag == TB_LINKER_SYMBOL_LAZY && b->tag == TB_LINKER_SYMBOL_LAZY) {
-        // just take the earlier symbol, this might count as a duplicate sym error ngl
-        return false;
-    } else if (a->tag == TB_LINKER_SYMBOL_IMPORT && b->tag == TB_LINKER_SYMBOL_IMPORT) {
-        // pick the smaller ordinal
-        return a->import.ordinal < b->import.ordinal;
-    } else if (a->tag == TB_LINKER_SYMBOL_LAZY || b->tag == TB_LINKER_SYMBOL_LAZY) {
-        // if one side is defined, we'll use that.
-        //
-        // keep the old symbol since we've triggered the move by the transition
-        // by keeping the old symbol we guarentee that a symbol which is LAZY or
-        // UNDEF first is never replaced by the respective copy (thus keeping the
-        // logic of assigning a weak sym a lot simpler).
-        if (a->tag == TB_LINKER_SYMBOL_UNKNOWN && b->tag == TB_LINKER_SYMBOL_LAZY) {
-            tb_linker_lazy_resolve(l, b);
-            return true;
-        } else if (a->tag == TB_LINKER_SYMBOL_LAZY && b->tag == TB_LINKER_SYMBOL_UNKNOWN) {
-            tb_linker_lazy_resolve(l, a);
-            return false;
-        } else {
-            return is_symbol_defined(b);
-        }
-    } else if (a->tag == TB_LINKER_SYMBOL_UNKNOWN) {
-        // if we're both unresolved then we don't need to do shit yet
-        return b->tag != TB_LINKER_SYMBOL_UNKNOWN;
-    } else if (b->tag == TB_LINKER_SYMBOL_UNKNOWN) {
-        return false;
-    } else if ((a->flags | b->flags) & TB_LINKER_SYMBOL_COMDAT) {
-        // if only one is COMDAT, we always pick the COMDAT one
-        if ((a->flags & TB_LINKER_SYMBOL_COMDAT) == 0) {
-            return true;
-        } else if ((b->flags & TB_LINKER_SYMBOL_COMDAT) == 0) {
-            return false;
-        } else {
+    if (a->tag == b->tag) {
+        switch (a->tag) {
+            case TB_LINKER_SYMBOL_UNKNOWN:
+            case TB_LINKER_SYMBOL_LAZY: {
+                // just take the earlier symbol, this might count as a duplicate sym error ngl
+                return false;
+            }
+
+            case TB_LINKER_SYMBOL_IMPORT: {
+                // pick the smaller ordinal
+                return a->import.ordinal < b->import.ordinal;
+            }
+
+            // symbol collision if we're overriding something that's
+            // not a forward ref.
+            case TB_LINKER_SYMBOL_NORMAL: {
+                mtx_lock(&l->lock);
+                printf("\x1b[31merror\x1b[0m: symbol collision: %.*s\n", (int) b->name.length, b->name.data);
+                printf("  old: "); print_name(a->normal.piece->obj->name); if (a->normal.piece->obj->parent) {
+                    printf("(");
+                    print_name(a->normal.piece->obj->parent->name);
+                    printf(")");
+                } printf("\n");
+                printf("  new: "); print_name(b->normal.piece->obj->name); if (b->normal.piece->obj->parent) {
+                    printf("(");
+                    print_name(b->normal.piece->obj->parent->name);
+                    printf(")");
+                } printf("\n");
+                mtx_unlock(&l->lock);
+                break;
+            }
+
             // COMDAT, we need to decide which of these lives but for now we don't care.
-            /* uint64_t old_order = a->tag == TB_LINKER_SYMBOL_NORMAL ? a->normal.order : 0;
-            uint64_t sym_order = b->tag == TB_LINKER_SYMBOL_NORMAL ? b->normal.order : 0;
-            return old_order > sym_order;*/
-            return false;
+            case TB_LINKER_SYMBOL_COMDAT: {
+                /* uint64_t old_order = a->tag == TB_LINKER_SYMBOL_NORMAL ? a->normal.order : 0;
+                uint64_t sym_order = b->tag == TB_LINKER_SYMBOL_NORMAL ? b->normal.order : 0;
+                return old_order > sym_order;*/
+                return false;
+            }
+
+            default: assert(0 && "TODO");
         }
-    } else {
-        // symbol collision if we're overriding something that's
-        // not a forward ref.
-        if (a->tag == TB_LINKER_SYMBOL_NORMAL && b->tag == TB_LINKER_SYMBOL_NORMAL) {
-            mtx_lock(&l->lock);
-            printf("\x1b[31merror\x1b[0m: symbol collision: %.*s\n", (int) b->name.length, b->name.data);
-            printf("  old: "); print_name(a->normal.piece->obj->name); if (a->normal.piece->obj->parent) {
-                printf("(");
-                print_name(a->normal.piece->obj->parent->name);
-                printf(")");
-            } printf("\n");
-            printf("  new: "); print_name(b->normal.piece->obj->name); if (b->normal.piece->obj->parent) {
-                printf("(");
-                print_name(b->normal.piece->obj->parent->name);
-                printf(")");
-            } printf("\n");
-            mtx_unlock(&l->lock);
-        }
+    }
+
+    // if one side is defined, we'll use that.
+    //
+    // keep the old symbol since we've triggered the move by the transition
+    // by keeping the old symbol we guarentee that a symbol which is LAZY or
+    // UNDEF first is never replaced by the respective copy (thus keeping the
+    // logic of assigning a weak sym a lot simpler).
+    if (a->tag == TB_LINKER_SYMBOL_UNKNOWN && b->tag == TB_LINKER_SYMBOL_LAZY) {
+        tb_linker_lazy_resolve(l, b);
+        return true;
+    } else if (a->tag == TB_LINKER_SYMBOL_LAZY && b->tag == TB_LINKER_SYMBOL_UNKNOWN) {
+        tb_linker_lazy_resolve(l, a);
         return false;
     }
+
+    return a->tag < b->tag;
 }
 
 void tb_linker_lazy_resolve(TB_Linker* l, TB_LinkerSymbol* sym) {
@@ -1472,14 +1490,12 @@ void tb_linker_lazy_resolve(TB_Linker* l, TB_LinkerSymbol* sym) {
         return;
     }
 
-    cuikperf_region_start("lazy resolve", NULL);
-
     #if 1
+    cuikperf_region_start("lazy resolve", NULL);
     log_info("Load object file at %d:%zu (for %.*s)", lib->header.file->fd, offset, (int) sym->name.length, sym->name.data);
     tb_linker_issue_prefetch(obj->linker, obj);
-    #endif
-
     cuikperf_region_end();
+    #endif
 }
 
 // if owned is true, the sym can be deleted if it's not inserted
@@ -1518,10 +1534,10 @@ TB_LinkerSymbol* tb_linker_symbol_insert(TB_Linker* l, TB_LinkerSymbol* new_sym,
     }
     #endif
 
+    // cuikperf_region_start("S", NULL);
     TB_LinkerSymbol* old;
     NBHM_Tx tx = symhs_tx_begin(&l->symbols, new_sym, false);
     do {
-
         // if the merge is false, meaning our new symbol is
         // ordered before the current one, we don't need to
         // commit anything.
@@ -1543,6 +1559,7 @@ TB_LinkerSymbol* tb_linker_symbol_insert(TB_Linker* l, TB_LinkerSymbol* new_sym,
         }
     } while (!symhs_tx_commit(&tx, new_sym));
     symhs_tx_end(&l->symbols);
+    // cuikperf_region_end();
 
     // I think all calls have the "owned" as true? check that out later and maybe
     // decide we don't need it
@@ -1865,21 +1882,26 @@ bool tb_linker_layout(TB_Linker* l) {
 ////////////////////////////////
 // Mark phase
 ////////////////////////////////
+TB_LinkerSymbol* tb__linker_module_find_reloc_target(TB_Linker* l, TB_LinkerSectionPiece* p, size_t i) {
+    const TB_LinkerReloc* relocs = p->relocs;
+    return tb_linker_root_symbol(l, relocs[i].target);
+}
+
+static bool tb_linker_is_piece_leaf(TB_LinkerSectionPiece* p) {
+    return p->reloc_count == 0 && dyn_array_length(p->assoc) == 0 && p->obj->module == NULL;
+}
+
 bool tb_linker_mark_piece(TB_Linker* l, TB_LinkerSectionPiece* p) {
     if (p->size == 0 || (p->parent->generic_flags & TB_LINKER_SECTION_DISCARD)) {
         return false;
     }
 
-    TB_LinkerPieceFlags flags = atomic_load_explicit(&p->flags, memory_order_acquire);
-    if ((flags & TB_LINKER_PIECE_LIVE) || !atomic_compare_exchange_strong(&p->flags, &flags, flags | TB_LINKER_PIECE_LIVE)) {
-        return false;
-    }
-
-    return true;
+    TB_LinkerPieceFlags old_flags = atomic_fetch_or(&p->flags, TB_LINKER_PIECE_LIVE);
+    return (old_flags & TB_LINKER_PIECE_LIVE) == 0;
 }
 
-// returns true if we marked it
-bool tb_linker_mark_symbol(TB_Linker* l, TB_LinkerSymbol* sym) {
+// returns non-NULL if we marked it
+TB_LinkerSectionPiece* tb_linker_mark_symbol(TB_Linker* l, TB_LinkerSymbol* sym) {
     if (sym->tag == TB_LINKER_SYMBOL_UNKNOWN || sym->tag == TB_LINKER_SYMBOL_LAZY) {
         TB_LinkerSymbol* alt = tb_linker_root_symbol(l, atomic_load_explicit(&sym->weak_alt, memory_order_relaxed));
         if (alt && alt->tag != TB_LINKER_SYMBOL_UNKNOWN && alt->tag != TB_LINKER_SYMBOL_LAZY) {
@@ -1891,49 +1913,60 @@ bool tb_linker_mark_symbol(TB_Linker* l, TB_LinkerSymbol* sym) {
         }
     }
 
-    // add import to table
-    if (sym->tag == TB_LINKER_SYMBOL_IMPORT || sym->tag == TB_LINKER_SYMBOL_THUNK) {
-        TB_LinkerSymbol* imp_sym = sym;
-        if (sym->tag == TB_LINKER_SYMBOL_THUNK) {
-            imp_sym = sym->thunk;
+    switch (sym->tag) {
+        case TB_LINKER_SYMBOL_IMPORT:
+        case TB_LINKER_SYMBOL_THUNK:
+        {
+            TB_LinkerSymbol* imp_sym = sym;
+            if (sym->tag == TB_LINKER_SYMBOL_THUNK) {
+                imp_sym = sym->thunk;
+            }
+
+            // gotta mark the import sym to avoid duplicates
+            TB_LinkerSymbolFlags old_flags = atomic_fetch_or(&imp_sym->flags, TB_LINKER_SYMBOL_USED);
+            if (old_flags & TB_LINKER_SYMBOL_USED) {
+                return NULL;
+            }
+
+            // TODO(NeGate): consider a concurrent data structure here to avoid
+            // slamming this lock...
+            cuikperf_region_start2("import", imp_sym->name.length, (const char*) imp_sym->name.data);
+            ImportTable* imp_table = imp_sym->import.table;
+            mtx_lock(&imp_table->lock);
+            if (imp_table == NULL) {
+                imp_table->thunks = dyn_array_create(TB_LinkerSymbol*, 256);
+            }
+            dyn_array_put(imp_table->thunks, imp_sym);
+            mtx_unlock(&imp_table->lock);
+            cuikperf_region_end();
+            return NULL;
         }
 
-        // gotta mark the import sym to avoid duplicates
-        TB_LinkerSymbolFlags flags = atomic_load_explicit(&imp_sym->flags, memory_order_acquire);
-        if ((flags & TB_LINKER_SYMBOL_USED) || !atomic_compare_exchange_strong(&imp_sym->flags, &flags, flags | TB_LINKER_SYMBOL_USED)) {
-            // If we lose, someone else must've marked it
-            assert(flags & TB_LINKER_SYMBOL_USED);
-            return false;
+        // Accept
+        case TB_LINKER_SYMBOL_COMDAT:
+        case TB_LINKER_SYMBOL_NORMAL:
+        case TB_LINKER_SYMBOL_TB: {
+            TB_LinkerSymbolFlags old_flags = atomic_fetch_or(&sym->flags, TB_LINKER_SYMBOL_USED);
+            if (old_flags & TB_LINKER_SYMBOL_USED) {
+                return NULL;
+            }
+
+            return sym->normal.piece;
         }
 
-        // TODO(NeGate): consider a concurrent data structure here to avoid
-        // slamming this lock...
-        cuikperf_region_start2("import", imp_sym->name.length, (const char*) imp_sym->name.data);
-        ImportTable* imp_table = imp_sym->import.table;
-        mtx_lock(&imp_table->lock);
-        if (imp_table == NULL) {
-            imp_table->thunks = dyn_array_create(TB_LinkerSymbol*, 256);
-        }
-        dyn_array_put(imp_table->thunks, imp_sym);
-        mtx_unlock(&imp_table->lock);
-        cuikperf_region_end();
-        return false;
+        default:
+        return NULL;
     }
-
-    if (sym->tag != TB_LINKER_SYMBOL_NORMAL && sym->tag != TB_LINKER_SYMBOL_TB) {
-        return false;
-    }
-
-    return true;
 }
 
 enum {
-    RELOC_ALIGNMENT = 64*1024,
+    RELOC_ALIGNMENT = 16*1024,
 };
 
 enum {
-    MARK_STACK_MAX = 7
-    };
+    MARK_STACK_MAX = 8,
+    RELOC_MUNCH_SIZE = 4096,
+};
 
 typedef struct {
     TB_LinkerSectionPiece* p;
@@ -1962,21 +1995,17 @@ static void tb_linker_enqueue_piece(TB_Linker* l, TB_LinkerSectionPiece* p) {
     ctx->entries[ctx->top++] = (MarkEntry){ p, 0, p->reloc_count, 0, dyn_array_length(p->assoc) };
 
     // Requeue task as high-priority
-    if (p->reloc_size != 0 && !tpool_is_high_io_load(l->jobs.pool)) {
-        size_t base  = p->reloc_pos & -RELOC_ALIGNMENT;
-        size_t limit = (p->reloc_pos + p->reloc_size + RELOC_ALIGNMENT - 1) & -RELOC_ALIGNMENT;
-        if (limit > p->obj->file->size) {
-            limit = p->obj->file->size;
-        }
-        tb_linker_job_prefetch(l, p->obj->file, base, limit - base);
+    /*if (p->reloc_size != 0 && !tpool_is_high_io_load(l->jobs.pool)) {
+    size_t base  = p->reloc_pos & -RELOC_ALIGNMENT;
+    size_t limit = (p->reloc_pos + p->reloc_size + RELOC_ALIGNMENT - 1) & -RELOC_ALIGNMENT;
+    if (limit > p->obj->file->size) {
+    limit = p->obj->file->size;
     }
+    tb_linker_job_prefetch(l, p->obj->file, base, limit - base);
+    }*/
 
     void* args[2] = { l, job };
     tpool_add_task2(l->jobs.pool, true, bcache_job_forward, 2, args);
-}
-
-static bool tb_linker_is_piece_leaf(TB_LinkerSectionPiece* p) {
-    return p->reloc_count == 0 && dyn_array_length(p->assoc) == 0 && p->obj->module == NULL;
 }
 
 static void tb_linker_mark_visit_sync(MarkJob* ctx, TB_Linker* l, TB_LinkerSectionPiece* p);
@@ -2042,18 +2071,22 @@ static void tb_linker_mark_visit_sync(MarkJob* ctx, TB_Linker* l, TB_LinkerSecti
 
 static bool tb_linker_mark_job(TB_Linker* l, BCache_Job* job, void* arg) {
     MarkJob* ctx = (MarkJob*) job->extra;
-    cuikperf_region_start("visit", NULL);
+
+    char buf[20];
+    snprintf(buf, 20, "%d", job->id);
+    cuikperf_region_start("visit", buf);
 
     while (ctx->top > 0) retry: {
         MarkEntry* entry = &ctx->entries[ctx->top - 1];
         TB_LinkerSectionPiece* p = entry->p;
 
-        cuikperf_region_start("chunk", NULL);
+        snprintf(buf, 20, "%p", p);
+        cuikperf_region_start("chunk", buf);
 
         #ifdef CONFIG_HAS_TB
-        RelocParser parse_reloc = p->obj && p->obj->module ? tb__linker_module_parse_reloc : l->vtbl.parse_reloc;
+        RelocTarget find_reloc_target = p->obj && p->obj->module ? tb__linker_module_find_reloc_target : l->vtbl.find_reloc_target;
         #else
-        RelocParser parse_reloc = l->vtbl.parse_reloc;
+        RelocTarget find_reloc_target = l->vtbl.find_reloc_target;
         #endif
 
         // Mostly marking things which don't need read requests
@@ -2062,40 +2095,45 @@ static bool tb_linker_mark_job(TB_Linker* l, BCache_Job* job, void* arg) {
         assert(p->obj != NULL);
         assert(p->relocs != NULL || p->reloc_size == 0);
 
-        // Wait for relocation table to appear, maybe we wanna split this read...
-        if (entry->tail != entry->limit) {
-            size_t base  = p->reloc_pos & -RELOC_ALIGNMENT;
-            size_t limit = (p->reloc_pos + p->reloc_size + RELOC_ALIGNMENT - 1) & -RELOC_ALIGNMENT;
-            if (limit > p->obj->file->size) {
-                limit = p->obj->file->size;
-            }
-            entry->tail = entry->limit;
-
-            cuikperf_region_end();
-            tb_linker_job_file(job, p->obj->file);
-            if (!tb_linker_job_read_FAST(l, job, base, limit - base, NULL)) {
-                cuikperf_region_end();
-                return false;
-            }
-            cuikperf_region_start("chunk", NULL);
-        }
-
         // Walking the relocation tables is an interruptable job because it's
         // so I/O heavy.
         size_t kid_i = entry->i;
-        while (kid_i < entry->limit) {
-            #if 0
-            if (entry->tail != entry->limit && kid_i + 4096 >= entry->tail) {
-                size_t readahead = kid_i + 4096;
-                if (readahead > entry->limit) {
-                    readahead = entry->limit;
+        size_t tail  = entry->tail;
+        size_t limit = entry->limit;
+
+        // Wait for relocation table to appear, maybe we wanna split this read...
+        if (1 && tail != limit) {
+            size_t base = p->reloc_pos & -RELOC_ALIGNMENT;
+            size_t end  = (p->reloc_pos + p->reloc_size + RELOC_ALIGNMENT - 1) & -RELOC_ALIGNMENT;
+            if (end > p->obj->file->size) {
+                end = p->obj->file->size;
+            }
+            entry->tail = tail = limit;
+
+            cuikperf_region_end();
+            tb_linker_job_file(job, p->obj->file);
+            if (!tb_linker_job_read_FAST(l, job, base, end - base, NULL)) {
+                cuikperf_region_end();
+                return false;
+            }
+            cuikperf_region_start("chunk", buf);
+        }
+
+        while (kid_i < limit) {
+            // Refill
+            if (0 && tail < limit && kid_i + RELOC_MUNCH_SIZE >= entry->tail) {
+                tail = kid_i + RELOC_MUNCH_SIZE;
+                if (tail > limit) {
+                    tail = limit;
                 }
+
+                // Writeback
                 entry->i = kid_i;
-                entry->tail = readahead;
+                entry->tail = tail;
 
                 size_t reloc_entry_size = sizeof(COFF_ImageReloc);
                 size_t offset = p->reloc_pos + kid_i*reloc_entry_size;
-                size_t size   = (readahead - kid_i)*reloc_entry_size;
+                size_t size   = (tail - kid_i)*reloc_entry_size;
 
                 cuikperf_region_end();
                 tb_linker_job_file(job, p->obj->file);
@@ -2103,18 +2141,14 @@ static bool tb_linker_mark_job(TB_Linker* l, BCache_Job* job, void* arg) {
                     cuikperf_region_end();
                     return false;
                 }
-                cuikperf_region_start("chunk", NULL);
+                cuikperf_region_start("chunk", buf);
             }
-            #endif
 
-            TB_LinkerReloc rel;
-            parse_reloc(l, p, kid_i, &rel);
-            kid_i += 1;
-
-            TB_LinkerSymbol* sym = tb_linker_root_symbol(l, rel.target);
-            if (tb_linker_mark_symbol(l, sym)) {
-                TB_LinkerSectionPiece* sym_piece = tb_linker_get_piece(l, sym);
-                if (p != sym_piece && tb_linker_mark_push(ctx, l, sym_piece)) {
+            // Batch processing
+            while (kid_i < tail) {
+                TB_LinkerSymbol* sym = find_reloc_target(l, p, kid_i++);
+                TB_LinkerSectionPiece* sym_piece = tb_linker_mark_symbol(l, sym);
+                if (sym_piece != NULL && p != sym_piece && tb_linker_mark_push(ctx, l, sym_piece)) {
                     entry->i = kid_i;
                     cuikperf_region_end();
                     goto retry;
@@ -2209,7 +2243,7 @@ void tb_linker_mark_live(TB_Linker* l) {
 // Exporting
 ////////////////////////////////
 enum {
-    EXPORT_BROADCAST_BATCH = 64,
+    EXPORT_BROADCAST_BATCH = 128,
     EXPORT_CHUNK_SIZE = 64*1024,
 };
 

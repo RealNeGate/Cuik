@@ -82,6 +82,28 @@ typedef struct {
     TB_LinkerSection* last_sec;
 } SectionParser;
 
+typedef struct {
+    size_t offset;
+    size_t size;
+} ParseDirective;
+
+static bool defer_read_directives(TB_Linker* l, BCache_Job* job, void* arg) {
+    BCache_File* file = job->file;
+    const uint8_t* curr = arg;
+    ParseDirective* dir = (ParseDirective*) job->extra;
+
+    cuikperf_region_start("defer_directive", NULL);
+    if (!tb_linker_job_read_FAST(l, job, dir->offset, dir->size, NULL)) {
+        cuikperf_region_end();
+        return false;
+    }
+
+    job->fn = pe_linker_parse_directives;
+    bool d = job->fn(l, job, job->arg);
+    cuikperf_region_end();
+    return d;
+}
+
 static TB_LinkerSectionPiece* load_section_piece(TB_Linker* l, TB_LinkerObject* obj, SectionParser* parser, COFF_SectionHeader* sec, uint64_t order) {
     TB_Slice s_name = tb_coff_section_name(parser->parser, sec);
     TB_LinkerSection* ls = parser->last_sec;
@@ -124,6 +146,7 @@ static TB_LinkerSectionPiece* load_section_piece(TB_Linker* l, TB_LinkerObject* 
     p->relocs = NULL;
     if (p->reloc_count) {
         p->relocs = &p->obj->file->raw_map[p->reloc_pos];
+        // tb_linker_job_prefetch(l, p->obj->file, p->reloc_pos, p->reloc_size);
     }
     if (sec_flags & IMAGE_SCN_LNK_COMDAT) {
         p->flags |= TB_LINKER_PIECE_COMDAT;
@@ -180,12 +203,19 @@ static void process_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj
 
                 if (sec->raw_data_size != 0) {
                     uint8_t* curr = &file->raw_map[file_header_offset + sec->raw_data_pos];
-                    uint8_t* end_directive = curr + sec->raw_data_size;
 
+                    #if 1
                     // Fork out a parallel task
-                    BCache_Job* job = tb_linker_job_new(l, obj->file, pe_linker_parse_directives, curr, sizeof(void*));
-                    *((void**) job->extra) = end_directive;
+                    BCache_Job* job = tb_linker_job_new(l, obj->file, pe_linker_parse_directives, curr, sizeof(ParseDirective));
+                    *((ParseDirective*) job->extra) = (ParseDirective){ file_header_offset + sec->raw_data_pos, sec->raw_data_size };
                     tb_linker_job_read(l, job, file_header_offset + sec->raw_data_pos, sec->raw_data_size, NULL);
+                    #else
+                    BCache_Job* job = tb_linker_job_new(l, obj->file, defer_read_directives, curr, sizeof(ParseDirective));
+                    *((ParseDirective*) job->extra) = (ParseDirective){ file_header_offset + sec->raw_data_pos, sec->raw_data_size };
+
+                    void* args[2] = { l, job };
+                    tpool_add_task2(l->jobs.pool, false, bcache_job_forward, 2, args);
+                    #endif
                 }
                 continue;
             }
@@ -246,8 +276,8 @@ static void process_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj
                 COFF_AuxSectionSymbol* comdat_aux = comdat_sections[section_idx];
                 TB_ASSERT(sym->type != TB_OBJECT_SYMBOL_WEAK_EXTERN);
                 if (comdat_aux) {
-                    cuikperf_region_start("T", NULL);
-                    s->flags |= TB_LINKER_SYMBOL_COMDAT;
+                    // cuikperf_region_start("T", NULL);
+                    s->tag = TB_LINKER_SYMBOL_COMDAT;
                     comdat_sections[section_idx] = NULL;
 
                     // private COMDATs always win
@@ -264,7 +294,7 @@ static void process_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj
                         sec2piece[section_idx] = NULL;
                         s = new_s;
                     }
-                    cuikperf_region_end();
+                    // cuikperf_region_end();
                     goto skip;
                 } else if (p == &UNKNOWN_LEADER) {
                     COFF_AuxSectionSymbol* comdat_aux = sym->extra;
@@ -298,7 +328,7 @@ static void process_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj
 
             // insert into global symbol table
             if (s != NULL && sym->type != TB_OBJECT_SYMBOL_STATIC) {
-                assert((s->flags & TB_LINKER_SYMBOL_COMDAT) == 0);
+                assert(s->tag != TB_LINKER_SYMBOL_COMDAT);
                 s = tb_linker_symbol_insert(l, s, true);
             }
 
@@ -412,11 +442,12 @@ static bool strsuffix(const uint8_t* str, const char* suf, size_t len) {
 static bool pe_linker_parse_directives(TB_Linker* l, BCache_Job* job, void* arg) {
     COFF_SectionHeader* sec = arg;
     cuikperf_region_start("directives", NULL);
-    tb_linker_worker_init(l);
 
     BCache_File* file = job->file;
+    ParseDirective* dir = (ParseDirective*) job->extra;
+
     const uint8_t* curr = arg;
-    const uint8_t* end_directive = *((void**) job->extra);
+    const uint8_t* end_directive = curr + dir->size;
 
     while (curr != end_directive) {
         while (curr != end_directive && *curr == ' ') {
