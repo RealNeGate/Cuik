@@ -206,44 +206,6 @@ bool pe_classify_input(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj) {
     // this means we'll need to parse the "archive file header".
     TB_Slice content = { &file->raw_map[obj->offset], PREFETCH_BLOCK_SIZE };
     size_t file_header_offset = obj->offset;
-    if (obj->offset > 0) {
-        TB_LinkerArchive* lib = (TB_LinkerArchive*) obj->parent;
-        COFF_ArchiveMemberHeader* sym = (COFF_ArchiveMemberHeader*) content.data;
-
-        assert(sym->size[0] != 0);
-        obj->size = tb__parse_decimal_int(sizeof(sym->size), sym->size);
-        obj->name = (TB_Slice){ (uint8_t*) sym->name, strchr(sym->name, ' ') - sym->name };
-        if (obj->name.data[0] == '/') {
-            // name is actually just an index into the long names table
-            size_t num = tb__parse_decimal_int(obj->name.length - 1, (char*) obj->name.data + 1);
-
-            // TODO(NeGate): better error checking for bad files
-            assert(num < lib->longnames_size);
-            size_t str_limit = num + 4096;
-            if (str_limit > lib->longnames_size) {
-                str_limit = lib->longnames_size;
-            }
-
-            // Fetch lazily from longnames
-            assert(lib->longnames_base + str_limit < lib->header.file->size);
-            JOB_READ(0, lib->longnames_base + num, str_limit - num, NULL);
-
-            // TODO(NeGate): unsafe approach to it
-            uint8_t* str = &lib->header.file->raw_map[lib->longnames_base + num];
-            size_t str_len = strlen((char*) str);
-            assert(str_len < 4096);
-
-            obj->name.data = str;
-            obj->name.length = str_len;
-        }
-
-        obj->skip_header = sizeof(COFF_ArchiveMemberHeader);
-        file_header_offset += sizeof(COFF_ArchiveMemberHeader);
-
-        // skip header now
-        content.data   += sizeof(COFF_ArchiveMemberHeader);
-        content.length -= sizeof(COFF_ArchiveMemberHeader);
-    }
 
     // Classify file from magic numbers
     if (memcmp(content.data, "\0\0\xFF\xFF", 4) == 0) {
@@ -750,7 +712,7 @@ static bool pe_export(TB_Linker* l, const char* file_name) {
 
     tb_linker_complete_appends(l);
 
-    if (0) {
+    if (1) {
         // printf("A %zu\n", nbhm_count(&l->symbols));
         cuikperf_region_end();
         return false;

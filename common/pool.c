@@ -279,11 +279,12 @@ bool tpool_process_cqes(TPool* pool, TPool_Thread* thread, int wait_res) {
     } else if (wait_res == -ETIME) {
         // if we timeout, we'll just process CQEs unless there is none
         return false;
+    } else if (io_uring_cq_ready(&thread->io_ring) == 0) {
+        return false;
     }
 
-    char buf[16];
-    snprintf(buf, 16, "%u", io_uring_cq_ready(ring));
-
+    char buf[32];
+    snprintf(buf, 32, "%d, %d", io_uring_sq_ready(&thread->io_ring), io_uring_cq_ready(&thread->io_ring));
     cuikperf_region_start("I/O", buf);
     if (wait_res < 0) {
         printf("error: io_uring_wait_cqe!");
@@ -366,7 +367,7 @@ static void try_submit_io(TPool* pool, TPool_Thread* thread, bool force) {
         uint64_t elapsed = t - thread->last_submit_t;
 
         int z = io_uring_sq_ready(&thread->io_ring);
-        if ((z > 64 && elapsed > 500000) || (z > 128)) {
+        if ((z > 128 && elapsed > 300000) || (z > 192)) {
             force = true;
         }
 
@@ -423,6 +424,27 @@ bool tpool_is_high_io_load(TPool* pool) {
     return est > (POOL_IO_DEPTH * 1) / 6;
 }
 
+static bool get_task(TPool* pool, TPool_Thread* current_thread, TPool_Task* task, bool hi) {
+    if (_tpool_queue_take(hi ? &current_thread->queue_hi : &current_thread->queue_lo, task) == GRAB_SUCCESS) {
+        return true;
+    }
+
+    int idx = current_thread->idx;
+    for (int i = 1; i < pool->thread_count; i++) {
+        if (!TPOOL_LOAD(pool->tasks_left)) {
+            break;
+        }
+
+        idx = (idx + 1) % pool->thread_count;
+        TPool_Thread *thread = &pool->threads[idx];
+        if (_tpool_queue_steal(hi ? &thread->queue_hi : &thread->queue_lo, task) == GRAB_SUCCESS) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 static void issue_load(TPool* pool, TPool_Thread* current_thread) {
     work_start:
     if (!pool->running) {
@@ -437,50 +459,55 @@ static void issue_load(TPool* pool, TPool_Thread* current_thread) {
 
     TPool_Task task;
     size_t old_finished = 0, finished_tasks = 0;
+    uint64_t overload = 64; // (POOL_IO_DEPTH * 2) / 3;
 
+    // Fill and drain cycles
     bool retry;
     do {
         retry = false;
         old_finished = finished_tasks;
 
-        // Process CQEs, can produce more work
-        #ifdef CUIK_USE_URING
         if (current_thread->has_pair) {
-            uint64_t overload = 64; // (POOL_IO_DEPTH * 2) / 3;
-            while (_tpool_queue_take(&current_thread->queue_lo, &task) == GRAB_SUCCESS) {
-                task.do_work(pool, task.args);
-                finished_tasks += 1;
-
-                unsigned ready = io_uring_cq_ready(&current_thread->io_ring);
-                if (ready >= overload) {
-                    tpool_process_cqes(pool, current_thread, 0);
+            // Try to submit 64 SQEs in a batch
+            char buf[32];
+            snprintf(buf, 32, "%d, %d", io_uring_sq_ready(&current_thread->io_ring), io_uring_cq_ready(&current_thread->io_ring));
+            if (io_uring_sq_ready(&current_thread->io_ring) < overload) {
+                cuikperf_region_start("SQ fill", buf);
+                while (io_uring_sq_ready(&current_thread->io_ring) < overload &&
+                       get_task(pool, current_thread, &task, false)) {
+                    task.do_work(pool, task.args);
+                    finished_tasks += 1;
                 }
+                cuikperf_region_end();
             }
 
-            // Do we have room to add more I/O tasks rn
-            /* while (!tpool_is_high_io_load(pool) && _tpool_queue_take(&current_thread->queue_hi, &task) == GRAB_SUCCESS) {
-            task.do_work(pool, task.args);
-            finished_tasks += 1;
-            } */
+            try_submit_io(pool, current_thread, true);
 
-            unsigned ready = io_uring_cq_ready(&current_thread->io_ring);
-            if (ready > 0) {
-                retry = tpool_process_cqes(pool, current_thread, 0);
+            // Run tasks that don't add I/O until we've drained CQEs.
+            snprintf(buf, 32, "%d, %d", io_uring_sq_ready(&current_thread->io_ring), io_uring_cq_ready(&current_thread->io_ring));
+            if (io_uring_cq_ready(&current_thread->io_ring) < overload) {
+                cuikperf_region_start("CQ drain", buf);
+                while (io_uring_cq_ready(&current_thread->io_ring) < overload &&
+                       get_task(pool, current_thread, &task, true)) {
+                    task.do_work(pool, task.args);
+                    finished_tasks += 1;
+                }
+                cuikperf_region_end();
             }
-        } else
-        #endif
-        {
-            while (_tpool_queue_take(&current_thread->queue_lo, &task) == GRAB_SUCCESS) {
+
+            tpool_process_cqes(pool, current_thread, 0);
+        } else {
+            while (!current_thread->has_pair && get_task(pool, current_thread, &task, false)) {
                 task.do_work(pool, task.args);
                 finished_tasks += 1;
             }
 
-            while (_tpool_queue_take(&current_thread->queue_hi, &task) == GRAB_SUCCESS) {
+            while (!current_thread->has_pair && get_task(pool, current_thread, &task, true)) {
                 task.do_work(pool, task.args);
                 finished_tasks += 1;
             }
         }
-    } while (old_finished != finished_tasks || retry);
+    } while (old_finished != finished_tasks);
 
     if (finished_tasks > 0) {
         tasks_left = atomic_fetch_sub(&pool->tasks_left, finished_tasks) - finished_tasks;
@@ -491,64 +518,17 @@ static void issue_load(TPool* pool, TPool_Thread* current_thread) {
         }
     }
 
-    // If there's still work somewhere and we don't have it, steal it.
-    if (TPOOL_LOAD(pool->tasks_left)) {
-        // cuikperf_region_start("steal", NULL);
-
-        bool dirty;
-        do {
-            dirty = false;
-
-            int idx = current_thread->idx;
-            for (int i = 0; i < pool->thread_count; i++) {
-                if (!TPOOL_LOAD(pool->tasks_left)) {
-                    break;
-                }
-
-                idx = (idx + 1) % pool->thread_count;
-                TPool_Thread *thread = &pool->threads[idx];
-
-                TPool_Task task;
-                int ret;
-
-                ret = _tpool_queue_steal(&thread->queue_lo, &task);
-                dirty |= (ret == GRAB_FAILED);
-
-                if (ret == GRAB_FAILED || ret == GRAB_EMPTY) {
-                    ret = _tpool_queue_steal(&thread->queue_hi, &task);
-                    dirty |= (ret == GRAB_FAILED);
-                }
-
-                // fail twice? we'll try to find another thread, it might
-                // make sense to prioritize certain thread scan orderings
-                if (ret == GRAB_FAILED || ret == GRAB_EMPTY) {
-                    continue;
-                }
-
-                task.do_work(pool, task.args);
-                if (TPOOL_ATOMIC_FUTEX_DEC(pool->tasks_left) == 1) {
-                    futex_signal(&pool->tasks_left);
-                }
-
-                // cuikperf_region_end();
-                goto work_start;
-            }
-        } while (dirty);
-
-        // cuikperf_region_end();
-    }
-
-    try_submit_io(pool, current_thread, true);
-
     if (current_thread->has_pair) {
         struct __kernel_timespec ts;
         ts.tv_sec  = 0;
-        ts.tv_nsec = 10000;
+        ts.tv_nsec = 100000;
 
         // consume and process all the I/O completion responses
-        int ret = io_uring_wait_cqes(&current_thread->io_ring, &cqe, 8, &ts, NULL);
+        int ret = io_uring_wait_cqes(&current_thread->io_ring, &cqe, 64, &ts, NULL);
         tpool_process_cqes(pool, current_thread, ret);
     }
+
+    try_submit_io(pool, current_thread, true);
 }
 
 int _tpool_worker(void *ptr) {
@@ -716,14 +696,14 @@ void tpool_io_read(TPool* pool, int fd, size_t offset, size_t size, void* data, 
 void tpool_add_task(TPool *pool, bool hi_prio, tpool_task_proc* fn, void* val) {
     assert(tpool_is_pool_thread);
     TPool_Thread *current_thread = &pool->threads[tpool_current_thread_idx];
-    TPool_Queue* queue = hi_prio ? &current_thread->queue_lo : &current_thread->queue_lo;
+    TPool_Queue* queue = hi_prio ? &current_thread->queue_hi : &current_thread->queue_lo;
     _tpool_queue_push(pool, queue, fn, 1, &val);
 }
 
 void tpool_add_task2(TPool *pool, bool hi_prio, tpool_task_proc* fn, int arg_count, void** args) {
     assert(tpool_is_pool_thread);
     TPool_Thread *current_thread = &pool->threads[tpool_current_thread_idx];
-    TPool_Queue* queue = hi_prio ? &current_thread->queue_lo : &current_thread->queue_lo;
+    TPool_Queue* queue = hi_prio ? &current_thread->queue_hi : &current_thread->queue_lo;
     _tpool_queue_push(pool, queue, fn, arg_count, args);
 }
 

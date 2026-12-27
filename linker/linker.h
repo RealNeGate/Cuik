@@ -33,7 +33,7 @@
 enum {
     // should at least be 60 (archive member header) + 20 (COFF header), rounded
     // to the next pow2.
-    PREFETCH_BLOCK_SIZE = 4096,
+    PREFETCH_BLOCK_SIZE = 4096 - 60,
     FILE_BLOCK_SIZE     = 4*1024,
 
     LINKER_MAX_READAHEAD = 256 * 1024,
@@ -49,7 +49,7 @@ typedef struct BCache_Job BCache_Job;
 typedef bool BCache_Fn(TB_Linker* l, BCache_Job* job, void* arg);
 
 enum {
-    BCACHE_MAX_SNOOPERS = 4096,
+    BCACHE_MAX_SNOOPERS = 1024,
     BCACHE_MAX_PROBES   = 16,
 };
 
@@ -75,6 +75,7 @@ struct BCache_Job {
     int id;
     BCache_File* file;
 
+    bool no_more_reads;
     uint64_t read_start;
 
     // Wait state
@@ -105,8 +106,7 @@ struct BCache_Job {
 typedef struct {
     // Window of available space
     size_t head, tail;
-
-    size_t offset, stride, limit, munch, byte_limit;
+    size_t munch, limit;
 
     // Readahead system
     BCache_File* file;
@@ -115,8 +115,9 @@ typedef struct {
     size_t ra_dist;
 } BCache_ArrayReader;
 
-void bcache_array_reader_init(BCache_ArrayReader* reader, BCache_File* file, size_t offset, size_t stride, size_t limit);
-bool bcache_array_reader_consume(TB_Linker* l, BCache_ArrayReader* reader, BCache_Job* job, bool force);
+void bcache_array_reader_init(BCache_ArrayReader* reader, BCache_File* file, size_t offset, size_t size);
+void bcache_array_reader_seek(TB_Linker* l, BCache_ArrayReader* reader, BCache_Job* job, size_t pos);
+bool bcache_array_reader_consume(TB_Linker* l, BCache_ArrayReader* reader, BCache_Job* job, size_t size, bool force);
 
 // block cache, we're not depending on the OS for file caching so
 // we need an approach to avoiding duplicate block reads.
@@ -139,14 +140,11 @@ struct TB_LinkerObject {
         BCache_File* file;
         size_t offset;
         size_t size;
-        bool classify;
 
         int stage;
 
         // BigCOFF
         bool is_big;
-        size_t skip_header;
-
         uint8_t* sections;
 
         size_t symbol_count;
@@ -167,32 +165,12 @@ struct TB_LinkerObject {
 struct TB_LinkerArchive {
     TB_LinkerObject header;
 
+    size_t member_pos;
     size_t prefetch_pos;
+    BCache_ArrayReader reader;
 
-    // offset to the first byte in the archive member (skipping the header)
-    size_t second_base;
     size_t longnames_base;
-
-    size_t second_size;
     size_t longnames_size;
-
-    uint32_t symbol_base;
-    uint32_t symbol_count;
-    uint32_t member_count;
-    bool loaded_members;
-
-    uint16_t* symbols;
-    uint32_t* members;
-    uint32_t symbol_strtab;
-
-    // Lazy parser state
-    BCache_ArrayReader strings;
-    size_t symbol_i, munch_start, munch_start_sym;
-
-    // String can be interrupted midway through parsing, if so this
-    // value will be non-0 and represent the lastest byte position
-    // after a non-zero char.
-    size_t string_split;
 
     uint64_t hashes;
     uint64_t total_time;
@@ -581,6 +559,8 @@ void tb_linker_job_file(BCache_Job* job, BCache_File* file);
 void tb_linker_job_read(TB_Linker* l, BCache_Job* job, size_t offset, size_t size, void** buffer);
 bool tb_linker_job_read_FAST(TB_Linker* l, BCache_Job* job, size_t offset, size_t size, void** buffer);
 void tb_linker_job_prefetch(TB_Linker* l, BCache_File* file, size_t offset, size_t size);
+
+void tb_linker_issue_prefetch(TB_Linker* l, TB_LinkerObject* obj);
 
 void  tb_linker_worker_init(TB_Linker* l);
 void* tb_linker_moar_mem(size_t size);

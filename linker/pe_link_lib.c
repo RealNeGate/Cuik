@@ -32,51 +32,6 @@ static size_t ideally_fast_skip16(const char* strtab, int limit, size_t str_head
     return str_head;
 }
 
-static void lazy_import_task(TPool* pool, void** args) {
-    TB_LinkerArchive* lib = args[0];
-    BCache_File* file = lib->header.file;
-
-    TB_Slice name = tb_linker_get_base_name(lib->header.name);
-    cuikperf_region_start2("lazy parse", name.length, (const char*) name.data);
-
-    TB_Linker* l = lib->header.linker;
-    tb_linker_worker_init(l);
-
-    size_t i = (size_t) args[1], limit = i + LAZY_IMPORT_BATCH_SIZE;
-    if (limit > lib->symbol_count) {
-        limit = lib->symbol_count;
-    }
-
-    size_t strtab_size = (lib->second_base + lib->second_size) - lib->symbol_strtab;
-
-    size_t j = (size_t) args[2];
-    char* strtab = (char*) &lib->header.file->raw_map[lib->symbol_strtab];
-    while (i < limit) {
-        uint16_t offset_index = lib->symbols[i] - 1;
-        const char* name = &strtab[j];
-        size_t next = ideally_fast_skip16(strtab, 1, j, strtab_size - j);
-        // size_t len = ideally_fast_strlen(name);
-
-        #if 0
-        printf("SYMBOL %zu | %d | %d | %s\n", i, offset_index, lib->members[offset_index], name);
-        #endif
-
-        assert(offset_index < lib->member_count);
-        assert(lib->members[offset_index] < lib->header.file->size);
-        TB_LinkerSymbol* s = tb_arena_alloc(&linker_perm_arena, sizeof(TB_LinkerSymbol));
-        *s = (TB_LinkerSymbol){
-            .name   = { (const uint8_t*) name, (next - j) - 1 },
-            .tag    = TB_LINKER_SYMBOL_LAZY,
-            .lazy   = { NULL, lib, lib->members[offset_index] },
-        };
-        s = tb_linker_symbol_insert(l, s, true);
-        i += 1, j = next;
-    }
-
-    cuikperf_region_end();
-    tb_linker_job_done(l);
-}
-
 static void add_lazy_sym(TB_Linker* l, TB_LinkerArchive* lib, const char* name, size_t length, size_t offset_index, size_t symbol_i) {
     #if 0
     // printf("SYMBOL %zu | %zu | %#x | %s\n", symbol_i, offset_index, lib->members[offset_index], name);
@@ -99,162 +54,85 @@ static bool step_lib_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj, T
     BCache_File* file = obj->file;
     uint8_t* raw_map = file->raw_map;
 
-    assert(obj->offset + obj->skip_header == 0 && "No nested libs... yet?");
+    assert(obj->offset == 0 && "No nested libs... yet?");
     TB_LinkerArchive* lib = (TB_LinkerArchive*) obj;
-    switch (job->state) {
-        case 0: {
-            COFF_ArchiveMemberHeader first;
-            assert(prefetch.length >= 8 + sizeof(COFF_ArchiveMemberHeader));
-            memcpy(&first, &prefetch.data[8], sizeof(COFF_ArchiveMemberHeader));
-            if (memcmp(first.name, (char[16]) { "/               " }, 16) != 0) {
-                fprintf(stderr, "TB archive parser: first archive member name is invalid\n");
+
+    bcache_array_reader_init(&lib->reader, &lib->header.file, 8, lib->header.size);
+    bcache_array_reader_seek(l, &lib->reader, job, 0);
+    bcache_array_reader_consume(l, &lib->reader, job, sizeof(COFF_ArchiveMemberHeader) + PREFETCH_BLOCK_SIZE, false);
+
+    // Iterate all archive members, we'll be immediately loading all symbols
+    // in a weak sense right now.
+    while (lib->member_pos < lib->header.size) {
+        size_t limit = lib->member_pos + sizeof(COFF_ArchiveMemberHeader) + PREFETCH_BLOCK_SIZE;
+        if (limit > lib->header.size) { limit = lib->header.size; }
+        if (limit - lib->member_pos < sizeof(COFF_ArchiveMemberHeader)) { break; }
+        if (!tb_linker_job_read_FAST(l, job, lib->member_pos, limit - lib->member_pos, NULL)) {
+            return false;
+        }
+
+        COFF_ArchiveMemberHeader* header = (COFF_ArchiveMemberHeader*) &raw_map[lib->member_pos];
+        bool is_first_or_second = header->name[0] == '/' && header->name[1] == ' ';
+        bool is_longnames       = header->name[0] == '/' && header->name[1] == '/' && header->name[2] == ' ';
+        size_t content_length = tb__parse_decimal_int(sizeof(header->size), header->size);
+
+        size_t next_member_pos = lib->member_pos + sizeof(COFF_ArchiveMemberHeader) + content_length;
+        next_member_pos = (next_member_pos + 1) & ~1;
+
+        // Don't process first or second archive members
+        bool yield = false;
+        if (is_longnames) {
+            lib->longnames_base = lib->member_pos + sizeof(COFF_ArchiveMemberHeader);
+            lib->longnames_size = content_length;
+            if (!tb_linker_job_read_FAST(l, job, lib->longnames_base, content_length, NULL)) {
+                lib->member_pos = next_member_pos;
                 return false;
             }
-            size_t first_content_length = tb__parse_decimal_int(sizeof(first.size), first.size);
+        } else if (memcmp(header->name, "/<XFGHASHMAP>/  ", 16) == 0) {
+            // Skip XFGHASHMAP, has something to do with Win11 control flow guards? idk, idc
+        } else if (!is_first_or_second) {
+            // Load object file
+            TB_Slice name = (TB_Slice){ (uint8_t*) header->name, strchr(header->name, ' ') - header->name };
+            if (name.data[0] == '/' && (name.data[1] >= '0' && name.data[1] <= '9')) {
+                size_t num = tb__parse_decimal_int(sizeof(header->name) - 1, (char*) header->name + 1);
+                uint8_t* str = &file->raw_map[lib->longnames_base + num];
 
-            // Advance
-            size_t file_offset = 8 + sizeof(COFF_ArchiveMemberHeader) + first_content_length;
-            file_offset = (file_offset + 1u) & ~1u;
-
-            // Fetch second headeer and member list
-            lib->second_base = file_offset + sizeof(COFF_ArchiveMemberHeader);
-            JOB_READ(1, file_offset, sizeof(COFF_ArchiveMemberHeader) + sizeof(uint32_t), NULL);
-        }
-
-        // Find placement for longnames and load member list
-        case 1: {
-            size_t file_offset = lib->second_base - sizeof(COFF_ArchiveMemberHeader);
-            uint8_t* second_data = &raw_map[lib->second_base];
-
-            COFF_ArchiveMemberHeader second;
-            memcpy(&second, &raw_map[file_offset], sizeof(COFF_ArchiveMemberHeader));
-            if (memcmp(second.name, (char[16]) { "/               " }, 16) != 0) {
-                fprintf(stderr, "TB archive parser: second archive member name is invalid, %.*s\n", 16, second.name);
-                return false;
-            }
-            lib->second_size = tb__parse_decimal_int(sizeof(second.size), second.size);
-
-            // Advance
-            file_offset += sizeof(COFF_ArchiveMemberHeader) + lib->second_size;
-            file_offset = (file_offset + 1u) & ~1u;
-            lib->longnames_base = file_offset + sizeof(COFF_ArchiveMemberHeader);
-
-            // TODO(NeGate): better error checking for bad files
-            memcpy(&lib->member_count, second_data, sizeof(uint32_t));
-            lib->members = (uint32_t*) &second_data[4];
-
-            // Fetch symbols
-            lib->symbol_base = lib->second_base + 4 + lib->member_count*sizeof(uint32_t);
-
-            size_t readahead = lib->symbol_base + sizeof(uint32_t);
-            JOB_READ(2, lib->second_base, readahead - lib->second_base, NULL);
-        }
-
-        // Load symbols
-        case 2: {
-            uint8_t* second = &raw_map[lib->second_base];
-
-            // TODO(NeGate): better error checking for bad files
-            memcpy(&lib->symbol_count, &second[4 + lib->member_count*4], sizeof(uint32_t));
-            lib->symbols = (uint16_t*) &second[8 + lib->member_count*4];
-
-            size_t file_offset = lib->second_base;
-            file_offset += 4 + lib->member_count*4;
-            file_offset += 4 + lib->symbol_count*2;
-            lib->symbol_strtab = file_offset;
-            JOB_READ(3, lib->symbol_base, lib->symbol_strtab - lib->symbol_base, NULL);
-        }
-
-        // Load longnames
-        case 3: {
-            JOB_READ(4, lib->longnames_base, sizeof(COFF_ArchiveMemberHeader), NULL);
-        }
-
-        // Parse longnames
-        case 4: {
-            size_t file_offset = lib->longnames_base - sizeof(COFF_ArchiveMemberHeader);
-
-            COFF_ArchiveMemberHeader longnames;
-            memcpy(&longnames, &raw_map[file_offset], sizeof(COFF_ArchiveMemberHeader));
-            if (memcmp(longnames.name, (char[16]) { "//              " }, 16) == 0) {
-                lib->longnames_size = tb__parse_decimal_int(sizeof(longnames.size), longnames.size);
-
-                // Advance
-                file_offset += sizeof(COFF_ArchiveMemberHeader) + lib->longnames_size;
-                file_offset = (file_offset + 1u) & ~1u;
-            }
-
-            // Round down to only grab a page at first
-            size_t top = lib->second_base + lib->second_size;
-            bcache_array_reader_init(&lib->strings, lib->header.file, lib->symbol_strtab, 1, top - lib->symbol_strtab);
-            job->state = 5;
-        }
-
-        // Parse lazy symbols
-        case 5: {
-            size_t symbol_i = lib->symbol_i;
-            size_t second_size = lib->second_size;
-
-            size_t strtab_size = (lib->second_base + second_size) - lib->symbol_strtab;
-            char* strtab = (char*) &lib->header.file->raw_map[lib->symbol_strtab];
-            assert(strtab != NULL);
-
-            while (symbol_i < lib->symbol_count) {
-                // Fetch ahead on the string table, the only reason we're even breaking it
-                // up into pieces is to allow avoid stalling all other workers and read requests
-                // while we wait for ours.
-                if (!bcache_array_reader_consume(l, &lib->strings, job, lib->string_split == lib->strings.tail)) {
-                    return false;
+                size_t str_limit = num;
+                while (str_limit < lib->longnames_size && file->raw_map[lib->longnames_base + str_limit] != 0) {
+                    str_limit++;
                 }
-
-                size_t string_head = lib->strings.head;
-                size_t string_tail = lib->strings.tail;
-
-                size_t next;
-                if (lib->string_split && symbol_i < lib->symbol_count && string_head != string_tail) {
-                    assert(string_head < strtab_size);
-                    uint16_t offset_index = lib->symbols[symbol_i] - 1;
-                    const char* name = &strtab[string_head];
-
-                    size_t next = ideally_fast_skip16(strtab, 1, lib->string_split, string_tail);
-                    if (string_tail != strtab_size && next == string_tail && strtab[next - 1] != 0) {
-                        lib->string_split = next;
-                        continue;
-                    }
-
-                    add_lazy_sym(l, lib, name, (next - string_head) - 1, offset_index, symbol_i);
-                    symbol_i += 1, string_head = next, lib->string_split = 0;
-                }
-
-                // Hot loop, insert symbols
-                while (symbol_i < lib->symbol_count && string_head != string_tail) {
-                    assert(string_head < strtab_size);
-                    uint16_t offset_index = lib->symbols[symbol_i] - 1;
-                    const char* name = &strtab[string_head];
-                    size_t next = ideally_fast_skip16(strtab, 1, string_head, string_tail);
-
-                    // check for split strings and insert it before properly continuing,
-                    // technically you can run into an arbitrary count of these but
-                    // it's unlikely you'll hit even 2 in a row.
-                    if (string_tail != strtab_size && next == string_tail && strtab[next - 1] != 0) {
-                        lib->string_split = next;
-                        break;
-                    }
-
-                    add_lazy_sym(l, lib, name, (next - string_head) - 1, offset_index, symbol_i);
-                    symbol_i += 1, string_head = next;
-                }
-
-                lib->strings.head = string_head;
-                lib->symbol_i = symbol_i;
+                assert(str_limit != num);
+                name = (TB_Slice){ str, str_limit - num };
             }
+            // printf("LOAD %.*s @ %zu (%.3f MiB)\n", (int) name.length, name.data, (uint8_t*) header - file->raw_map, content_length / (1024.0 * 1024.0));
 
-            // printf("THROUGHPUT %.3f ns/op | %.3f clk/op | %d\n", cuik_special_time(lib->total_time) / (double) lib->symbol_count, lib->total_time / (double) lib->symbol_count, lib->symbol_count);
-            return true;
+            // create object file, we don't know the name
+            // of it just yet but that'll be filled in soon.
+            cuikperf_region_start("insert", NULL);
+            TB_LinkerObject* obj = tb_linker_moar_mem(sizeof(TB_LinkerObject));
+            *obj = (TB_LinkerObject){
+                .linker = l,
+                .time   = lib->member_pos,
+                .name   = name,
+                .parent = &lib->header,
+                .file   = lib->header.file,
+                .offset = lib->member_pos + sizeof(COFF_ArchiveMemberHeader),
+                .size   = content_length,
+            };
+            cuikperf_region_end();
+
+            TB_LinkerObject* k = objhs_intern(&l->objects, obj);
+            if (k == obj) {
+                tb_linker_issue_prefetch(obj->linker, obj);
+            } else {
+                tb_linker_free_mem(k, sizeof(TB_LinkerObject));
+            }
         }
+
+        lib->member_pos = next_member_pos;
     }
 
-    tb_todo();
+    return true;
 }
 
 // uint64_t start = __rdtsc();

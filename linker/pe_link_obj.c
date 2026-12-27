@@ -26,7 +26,7 @@ static int obj_symbol_cmp(const void* a, const void* b) {
 static void process_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj);
 static bool step_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj, TB_Slice prefetch) {
     BCache_File* file = obj->file;
-    size_t file_header_offset = obj->offset + obj->skip_header;
+    size_t file_header_offset = obj->offset;
 
     switch (job->state) {
         case 0: {
@@ -63,6 +63,7 @@ static bool step_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj, T
 
         case 1: {
             size_t symstr_table_size = obj->size - obj->symbol_table_pos;
+            job->no_more_reads = true;
             JOB_READ(2, file_header_offset + obj->symbol_table_pos, symstr_table_size, &obj->symbol_table);
         }
 
@@ -93,6 +94,7 @@ static bool defer_read_directives(TB_Linker* l, BCache_Job* job, void* arg) {
     ParseDirective* dir = (ParseDirective*) job->extra;
 
     cuikperf_region_start("defer_directive", NULL);
+    job->no_more_reads = true;
     if (!tb_linker_job_read_FAST(l, job, dir->offset, dir->size, NULL)) {
         cuikperf_region_end();
         return false;
@@ -151,7 +153,7 @@ static TB_LinkerSectionPiece* load_section_piece(TB_Linker* l, TB_LinkerObject* 
 static TB_LinkerSectionPiece UNKNOWN_LEADER;
 static void process_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj) {
     BCache_File* file = obj->file;
-    size_t file_header_offset = obj->offset + obj->skip_header;
+    size_t file_header_offset = obj->offset;
 
     size_t symbol_size      = obj->is_big ? sizeof(COFF_BigSymbol) : sizeof(COFF_Symbol);
     TB_COFF_Parser parser   = { obj->name, .is_big = obj->is_big };
@@ -198,7 +200,7 @@ static void process_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj
                 if (sec->raw_data_size != 0) {
                     uint8_t* curr = &file->raw_map[file_header_offset + sec->raw_data_pos];
 
-                    #if 1
+                    #if 0
                     // Fork out a parallel task
                     BCache_Job* job = tb_linker_job_new(l, obj->file, pe_linker_parse_directives, curr, sizeof(ParseDirective));
                     *((ParseDirective*) job->extra) = (ParseDirective){ file_header_offset + sec->raw_data_pos, sec->raw_data_size };
@@ -208,7 +210,7 @@ static void process_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj
                     *((ParseDirective*) job->extra) = (ParseDirective){ file_header_offset + sec->raw_data_pos, sec->raw_data_size };
 
                     void* args[2] = { l, job };
-                    tpool_add_task2(l->jobs.pool, false, bcache_job_forward, 2, args);
+                    tpool_add_task2(l->jobs.pool, true, bcache_job_forward, 2, args);
                     #endif
                 }
                 continue;
@@ -266,9 +268,8 @@ static void process_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj
                 };
 
                 #if 0
-                static const char sss[] = "$stateUnwindMap$?catch$0@?0???2@YAPEAX_KW4align_val_t@std@@AEBUnothrow_t@1@@Z@4HA";
+                static const char sss[] = "__NULL_IMPORT_DESCRIPTOR";
                 if (sym->name.length == sizeof(sss)-1 && memcmp(sym->name.data, sss, sizeof(sss)-1) == 0) {
-                    __builtin_debugtrap();
                 }
                 #endif
 
@@ -301,7 +302,7 @@ static void process_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj
 
                     assert(sym->ordinal == i);
                     dyn_array_put(pending_indices, sym);
-                } else if (p != NULL && sym->type != TB_OBJECT_SYMBOL_STATIC) {
+                } else if (p != NULL && sym->type != TB_OBJECT_SYMBOL_STATIC && sym->type != TB_OBJECT_SYMBOL_SECTION) {
                     s = tb_linker_symbol_insert(l, s, true);
                 }
             } else if (sym->type == TB_OBJECT_SYMBOL_EXTERN || sym->type == TB_OBJECT_SYMBOL_WEAK_EXTERN) {

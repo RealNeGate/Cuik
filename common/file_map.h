@@ -35,7 +35,7 @@ static FileMap open_file_map_write(const char* filepath, size_t size) {
         .mapping = mapping,
         .size = size,
         .data = output
-    };
+        };
 }
 
 static FileMap open_file_map_read(const char* filepath) {
@@ -70,7 +70,7 @@ static FileMap open_file_map_read(const char* filepath) {
         .mapping = mapping,
         .size = size.QuadPart,
         .data = memory
-    };
+        };
 }
 
 static void close_file_map(FileMap* file_map) {
