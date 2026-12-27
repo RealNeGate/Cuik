@@ -313,8 +313,8 @@ void pe_append_module(TPool* pool, void** args) {
 
         TB_LinkerSectionPiece* p;
         p = tb_linker_append_piece(ls, PIECE_BUFFER, sections[i].total_size, obj);
-        p->buffer = raw_data;
-        p->buffer_size = sections[i].total_size;
+        p->buf = raw_data;
+        p->buf_size = sections[i].total_size;
         if (sections[i].comdat.type != 0) {
             p->flags |= TB_LINKER_PIECE_COMDAT;
         }
@@ -324,8 +324,9 @@ void pe_append_module(TPool* pool, void** args) {
         sections[i].piece = p;
 
         // convert relocations into the linker-friendly format
-        p->reloc_count = sections[i].reloc_count;
-        p->relocs = &relocs[reloc_count];
+        // p->reloc_count = sections[i].reloc_count;
+        // p->relocs = &relocs[reloc_count];
+        assert(0 && "TODO");
         reloc_count += sections[i].reloc_count;
     }
     #undef ON
@@ -431,14 +432,14 @@ void pe_append_module(TPool* pool, void** args) {
     tb_linker_job_done(l);
 }
 
-static TB_LinkerSymbol* pe_find_reloc_target(TB_Linker* l, TB_LinkerSectionPiece* p, size_t i) {
-    COFF_ImageReloc* relocs = (COFF_ImageReloc*) p->relocs;
+static TB_LinkerSymbol* pe_find_reloc_target(TB_Linker* l, TB_LinkerSectionPiece* p, void* reloc_ptr, size_t i) {
+    COFF_ImageReloc* relocs = (COFF_ImageReloc*) reloc_ptr;
     size_t sym_i = relocs[i].SymbolTableIndex;
     return tb_linker_root_symbol(l, p->symbol_map[sym_i]);
 }
 
-static void pe_parse_reloc(TB_Linker* l, TB_LinkerSectionPiece* p, size_t reloc_i, TB_LinkerReloc* out_reloc) {
-    TB_ObjectReloc rel = tb_coff_parse_reloc(p->relocs, reloc_i);
+static void pe_parse_reloc(TB_Linker* l, TB_LinkerSectionPiece* p, void* reloc_ptr, size_t reloc_i, TB_LinkerReloc* out_reloc) {
+    TB_ObjectReloc rel = tb_coff_parse_reloc(reloc_ptr, reloc_i);
     out_reloc->src_offset = rel.virtual_address;
     out_reloc->type       = rel.type;
     out_reloc->addend     = rel.addend;
@@ -557,8 +558,8 @@ static COFF_ImportDirectory* gen_imports(TB_Linker* l, PE_ImageDataDirectory* im
         TB_LinkerSection* rdata_sec = rdata->sections[dyn_array_length(rdata->sections) - 1];
         import_piece = tb_linker_append_piece(rdata_sec, PIECE_BUFFER, total_size, 0);
         import_piece->flags |= TB_LINKER_PIECE_LIVE;
-        import_piece->buffer = output;
-        import_piece->buffer_size = total_size;
+        import_piece->buf = output;
+        import_piece->buf_size = total_size;
         import_piece->offset = rdata_sec->size;
 
         dyn_array_put(rdata_sec->pieces, import_piece);
@@ -622,8 +623,8 @@ static COFF_ImportDirectory* gen_imports(TB_Linker* l, PE_ImageDataDirectory* im
         TB_LinkerSection* text_sec = text->sections[dyn_array_length(text->sections) - 1];
         TB_LinkerSectionPiece* piece = tb_linker_append_piece(text_sec, PIECE_BUFFER, l->trampolines.count, 0);
         piece->flags |= TB_LINKER_PIECE_LIVE;
-        piece->buffer = l->trampolines.data;
-        piece->buffer_size = l->trampolines.count;
+        piece->buf = l->trampolines.data;
+        piece->buf_size = l->trampolines.count;
         piece->offset = text_sec->size;
 
         dyn_array_put(text_sec->pieces, piece);
@@ -640,36 +641,6 @@ static void pe_init(TB_Linker* l) {
     l->entrypoint = "mainCRTStartup";
     l->subsystem = TB_WIN_SUBSYSTEM_CONSOLE;
     tb_linker_worker_init(l);
-
-    {
-        TB_LinkerSymbol* sym = tb_linker_new_symbol(l, sizeof("__ImageBase") - 1, "__ImageBase");
-        sym->tag = TB_LINKER_SYMBOL_IMAGEBASE;
-    }
-
-    #define symbol(name_) (tb_linker_new_symbol(l, sizeof(name_) - 1, name_)->tag = TB_LINKER_SYMBOL_ABSOLUTE)
-    // This is practically just ripped from LLD
-    //   https://github.com/llvm/llvm-project/blob/3d0a5bf7dea509f130c51868361a38daeee7816a/lld/COFF/Driver.cpp#L2192
-    symbol("__AbsoluteZero");
-    symbol("__volatile_metadata");
-    symbol("__guard_memcpy_fptr");
-    symbol("__guard_fids_count");
-    symbol("__guard_fids_table");
-    symbol("__guard_flags");
-    symbol("__guard_iat_count");
-    symbol("__guard_iat_table");
-    symbol("__guard_longjmp_count");
-    symbol("__guard_longjmp_table");
-    // Needed for MSVC 2017 15.5 CRT.
-    symbol("__enclave_config");
-    // Needed for MSVC 2019 16.8 CRT.
-    symbol("__guard_eh_cont_count");
-    symbol("__guard_eh_cont_table");
-    #undef symbol
-
-    // mark entrypoint as something that's accessed, so the lazy symbols get resolved.
-    tb_linker_import_symbol(l, (TB_Slice){ (const uint8_t*) l->entrypoint, strlen(l->entrypoint) });
-    tb_linker_import_symbol(l, (TB_Slice){ (const uint8_t*) "_load_config_used", sizeof("_load_config_used")-1 });
-    tb_linker_import_symbol(l, (TB_Slice){ (const uint8_t*) "_tls_used", sizeof("_tls_used")-1 });
 }
 
 static DynArray(PE_BaseReloc) find_base_relocs(TB_Linker* l) {
@@ -691,9 +662,10 @@ static DynArray(PE_BaseReloc) find_base_relocs(TB_Linker* l) {
             RelocParser parse_reloc = pe_parse_reloc;
             #endif
 
+            void* relocs = &p->obj->file->raw_map[p->reloc_pos];
             FOR_N(k, 0, p->reloc_count) {
                 TB_LinkerReloc rel;
-                parse_reloc(l, p, k, &rel);
+                parse_reloc(l, p, relocs, k, &rel);
                 if (rel.type == TB_OBJECT_RELOC_ADDR64) {
                     PE_BaseReloc br = { section->offset + p->offset + rel.src_offset, section->segment };
                     dyn_array_put(base_relocs, br);
@@ -746,7 +718,39 @@ static bool pe_export(TB_Linker* l, const char* file_name) {
     cuikperf_region_start("linker", NULL);
     tb_linker_complete_appends(l);
 
-    if (1) {
+    {
+        // Populate with special symbols
+        tb_linker_new_symbol(l, sizeof("__ImageBase") - 1, "__ImageBase")->tag = TB_LINKER_SYMBOL_IMAGEBASE;
+
+        #define symbol(name_) (tb_linker_new_symbol(l, sizeof(name_) - 1, name_)->tag = TB_LINKER_SYMBOL_ABSOLUTE)
+        // This is practically just ripped from LLD
+        //   https://github.com/llvm/llvm-project/blob/3d0a5bf7dea509f130c51868361a38daeee7816a/lld/COFF/Driver.cpp#L2192
+        symbol("__AbsoluteZero");
+        symbol("__volatile_metadata");
+        symbol("__guard_memcpy_fptr");
+        symbol("__guard_fids_count");
+        symbol("__guard_fids_table");
+        symbol("__guard_flags");
+        symbol("__guard_iat_count");
+        symbol("__guard_iat_table");
+        symbol("__guard_longjmp_count");
+        symbol("__guard_longjmp_table");
+        // Needed for MSVC 2017 15.5 CRT.
+        symbol("__enclave_config");
+        // Needed for MSVC 2019 16.8 CRT.
+        symbol("__guard_eh_cont_count");
+        symbol("__guard_eh_cont_table");
+        #undef symbol
+
+        // mark entrypoint as something that's accessed, so the lazy symbols get resolved.
+        tb_linker_import_symbol(l, (TB_Slice){ (const uint8_t*) l->entrypoint, strlen(l->entrypoint) });
+        tb_linker_import_symbol(l, (TB_Slice){ (const uint8_t*) "_load_config_used", sizeof("_load_config_used")-1 });
+        tb_linker_import_symbol(l, (TB_Slice){ (const uint8_t*) "_tls_used", sizeof("_tls_used")-1 });
+    }
+
+    tb_linker_complete_appends(l);
+
+    if (0) {
         // printf("A %zu\n", nbhm_count(&l->symbols));
         cuikperf_region_end();
         return false;
@@ -876,8 +880,8 @@ static bool pe_export(TB_Linker* l, const char* file_name) {
             }
 
             TB_ASSERT(l->main_reloc->size == relocs.count);
-            l->main_reloc->buffer = relocs.data;
-            l->main_reloc->buffer_size = relocs.count;
+            l->main_reloc->buf = relocs.data;
+            l->main_reloc->buf_size = relocs.count;
         }
     }
 

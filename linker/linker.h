@@ -214,33 +214,36 @@ typedef struct TB_LinkerReloc {
     TB_LinkerSymbol* target;
 } TB_LinkerReloc;
 
+typedef enum {
+    // doesn't get written to the image, just describes virtual memory
+    PIECE_BSS,
+    // Write from memory
+    PIECE_BUFFER,
+    // Range within a file
+    PIECE_FILE,
+    // Write TB_ModuleSection
+    PIECE_MODULE_SECTION,
+    // Write the TB module's pdata section
+    PIECE_PDATA,
+} TB_LinkerSectionPieceKind;
+
 // it's a linked list so i can do dumb insertion while parsing the pieces, once
 // we're doing layouting a sorted array will be constructed.
 struct TB_LinkerSectionPiece {
     _Atomic(TB_LinkerSectionPiece*) next;
 
-    enum {
-        // doesn't get written to the image, just describes virtual memory
-        PIECE_BSS,
-        // Write from memory
-        PIECE_BUFFER,
-        // Range within a file
-        PIECE_FILE,
-        // Write TB_ModuleSection
-        PIECE_MODULE_SECTION,
-        // Write the TB module's pdata section
-        PIECE_PDATA,
-    } kind;
-
-    _Atomic(TB_LinkerPieceFlags) flags;
-
     TB_LinkerSection* parent;
     TB_LinkerObject* obj;
 
+    _Atomic(uint8_t) flags;
+    uint8_t kind, align_log2;
+
     // offset wrt the final file.
-    uint32_t offset, size, align_log2;
+    uint32_t offset, size;
     // for consistent layout (since we're doing so much parallel stuff)
-    uint64_t order;
+    uint32_t order;
+    // points to where the object-file specific relocation data lies
+    uint32_t reloc_pos, reloc_count;
 
     // mostly for COMDAT associative sections
     DynArray(TB_LinkerSectionPiece*) assoc;
@@ -249,25 +252,18 @@ struct TB_LinkerSectionPiece {
     // indices are NULL because they map to COFF aux data)
     TB_LinkerSymbol** symbol_map;
 
-    // points to where the object-file specific relocation data lies
-    uint32_t reloc_count;
-    uint32_t reloc_size;
-    uint32_t reloc_pos;
-    // how many data bytes
-    uint32_t buffer_size;
-
-    void* relocs;
-
     union {
         // kind=PIECE_FILE
         struct {
             BCache_File* file;
+            uint32_t file_size;
             uint32_t file_offset;
         };
 
         // kind=PIECE_BUFFER
         struct {
-            const uint8_t* buffer;
+            const uint8_t* buf;
+            uint32_t buf_size;
         };
 
         // kind=PIECE_MODULE_SECTION
@@ -438,13 +434,13 @@ typedef struct TB_LinkerVtbl {
     // parsing the header to know what we're even looking at.
     bool (*classify_input)(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj);
 
-    TB_LinkerSymbol* (*find_reloc_target)(TB_Linker* l, TB_LinkerSectionPiece* p, size_t i);
-    void (*parse_reloc)(TB_Linker* l, TB_LinkerSectionPiece* p, size_t reloc_i, TB_LinkerReloc* out_reloc);
+    TB_LinkerSymbol* (*find_reloc_target)(TB_Linker* l, TB_LinkerSectionPiece* p, void* reloc_ptr, size_t i);
+    void (*parse_reloc)(TB_Linker* l, TB_LinkerSectionPiece* p, void* reloc_ptr, size_t reloc_i, TB_LinkerReloc* out_reloc);
     bool (*export)(TB_Linker* l, const char* file_name);
 } TB_LinkerVtbl;
 
-typedef void (*RelocParser)(TB_Linker* l, TB_LinkerSectionPiece* p, size_t reloc_i, TB_LinkerReloc* out_reloc);
-typedef TB_LinkerSymbol* (*RelocTarget)(TB_Linker* l, TB_LinkerSectionPiece* p, size_t reloc_i);
+typedef void (*RelocParser)(TB_Linker* l, TB_LinkerSectionPiece* p, void* reloc_ptr, size_t reloc_i, TB_LinkerReloc* out_reloc);
+typedef TB_LinkerSymbol* (*RelocTarget)(TB_Linker* l, TB_LinkerSectionPiece* p, void* reloc_ptr, size_t reloc_i);
 
 typedef struct TB_Linker TB_Linker;
 struct TB_Linker {
@@ -559,7 +555,7 @@ size_t tb__pad_file(uint8_t* output, size_t write_pos, char pad, size_t align);
 void tb_linker_apply_module_relocs(TB_Linker* l, TB_Module* m, TB_LinkerSection* text, uint8_t* output);
 size_t tb__apply_section_contents(TB_Linker* l, uint8_t* output, size_t write_pos, TB_LinkerSection* text, TB_LinkerSection* data, TB_LinkerSection* rdata, size_t section_alignment, size_t image_base);
 bool tb__linker_is_library_new(TB_Linker* l, const char* file_name);
-void tb__linker_module_parse_reloc(TB_Linker* l, TB_LinkerSectionPiece* p, size_t reloc_i, TB_LinkerReloc* out_reloc);
+void tb__linker_module_parse_reloc(TB_Linker* l, TB_LinkerSectionPiece* p, void* reloc_ptr, size_t reloc_i, TB_LinkerReloc* out_reloc);
 
 void tb_linker_push_named(TB_Linker* l, const char* name);
 void tb_linker_mark_live(TB_Linker* l);

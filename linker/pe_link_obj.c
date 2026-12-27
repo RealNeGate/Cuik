@@ -104,7 +104,7 @@ static bool defer_read_directives(TB_Linker* l, BCache_Job* job, void* arg) {
     return d;
 }
 
-static TB_LinkerSectionPiece* load_section_piece(TB_Linker* l, TB_LinkerObject* obj, SectionParser* parser, COFF_SectionHeader* sec, uint64_t order) {
+static TB_LinkerSectionPiece* load_section_piece(TB_Linker* l, TB_LinkerObject* obj, SectionParser* parser, COFF_SectionHeader* sec, uint32_t order) {
     TB_Slice s_name = tb_coff_section_name(parser->parser, sec);
     TB_LinkerSection* ls = parser->last_sec;
 
@@ -127,7 +127,7 @@ static TB_LinkerSectionPiece* load_section_piece(TB_Linker* l, TB_LinkerObject* 
     if ((sec_flags & IMAGE_SCN_CNT_UNINITIALIZED_DATA) == 0) {
         p->kind        = PIECE_FILE;
         p->file_offset = parser->file_header_offset + sec->raw_data_pos;
-        p->buffer_size = sec->raw_data_size;
+        p->file_size   = sec->raw_data_size;
         p->file        = obj->file;
     }
     if (sec_flags & 0x00F00000) {
@@ -140,14 +140,8 @@ static TB_LinkerSectionPiece* load_section_piece(TB_Linker* l, TB_LinkerObject* 
     }
     p->order = order;
     p->flags = (sec_flags & IMAGE_SCN_MEM_EXECUTE) ? TB_LINKER_PIECE_CODE : 0;
-    p->reloc_count = sec->num_reloc;
     p->reloc_pos = parser->file_header_offset + sec->pointer_to_reloc;
-    p->reloc_size = sec->num_reloc * sizeof(COFF_ImageReloc);
-    p->relocs = NULL;
-    if (p->reloc_count) {
-        p->relocs = &p->obj->file->raw_map[p->reloc_pos];
-        // tb_linker_job_prefetch(l, p->obj->file, p->reloc_pos, p->reloc_size);
-    }
+    p->reloc_count = sec->num_reloc;
     if (sec_flags & IMAGE_SCN_LNK_COMDAT) {
         p->flags |= TB_LINKER_PIECE_COMDAT;
     }
@@ -229,7 +223,7 @@ static void process_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj
 
             // remove all the alignment flags, they don't appear in linker sections
             uint32_t flags = sec_flags & ~0x00F00000;
-            sec2piece[i] = load_section_piece(l, obj, &sec_parser, sec, order + i);
+            sec2piece[i] = load_section_piece(l, obj, &sec_parser, sec, i);
         }
     }
 
@@ -251,9 +245,7 @@ static void process_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj
         while (i < parser.symbol_count) {
             assert(sym_count < parser.symbol_count);
             TB_ObjectSymbol* sym = &syms[sym_count++];
-            cuikperf_region_start("s", NULL);
             size_t c = tb_coff_parse_symbol(&parser, i, sym);
-            cuikperf_region_end();
             TB_ASSERT(c > 0);
 
             histo[sym->type]++;
@@ -265,7 +257,6 @@ static void process_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj
                 COFF_SectionHeader* sec = &sections[section_idx];
                 TB_LinkerSectionPiece* p = sec2piece[section_idx];
 
-                cuikperf_region_start("I", NULL);
                 s = tb_linker_moar_mem(sizeof(TB_LinkerSymbol));
                 *s = (TB_LinkerSymbol){
                     .name   = sym->name,
@@ -290,15 +281,13 @@ static void process_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj
                     // private COMDATs always win
                     TB_LinkerSymbol* new_s = s;
                     if (sym->type != TB_OBJECT_SYMBOL_STATIC) {
-                        cuikperf_region_start("J", NULL);
                         new_s = tb_linker_symbol_insert(l, s, true);
-                        cuikperf_region_end();
                     }
 
                     // construct section piece now, dedup this code
                     if (s == new_s) {
                         // remove all the alignment flags, they don't appear in linker sections
-                        sec2piece[section_idx] = s->normal.piece = load_section_piece(l, obj, &sec_parser, sec, order + i);
+                        sec2piece[section_idx] = s->normal.piece = load_section_piece(l, obj, &sec_parser, sec, i);
                     } else {
                         sec2piece[section_idx] = NULL;
                         s = new_s;
@@ -315,7 +304,6 @@ static void process_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj
                 } else if (p != NULL && sym->type != TB_OBJECT_SYMBOL_STATIC) {
                     s = tb_linker_symbol_insert(l, s, true);
                 }
-                cuikperf_region_end();
             } else if (sym->type == TB_OBJECT_SYMBOL_EXTERN || sym->type == TB_OBJECT_SYMBOL_WEAK_EXTERN) {
                 // symbols without a section number are proper externals (ones defined somewhere
                 // else that we might want)
@@ -348,7 +336,7 @@ static void process_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj
             [9] = "PENDING",
         };
 
-        FOR_N(i, 0, 10) {
+        if (0) FOR_N(i, 0, 10) {
             if (histo[i]) { printf("%s %d\n", NAMES[i], histo[i]); }
         }
     }
@@ -378,7 +366,7 @@ static void process_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj
 
                 if (leader != NULL) {
                     COFF_SectionHeader* sec = &sections[section_idx];
-                    TB_LinkerSectionPiece* p = load_section_piece(l, obj, &sec_parser, sec, order + section_idx);
+                    TB_LinkerSectionPiece* p = load_section_piece(l, obj, &sec_parser, sec, section_idx);
 
                     tb_linker_associate(l, leader, p);
                     sec2piece[section_idx] = p;

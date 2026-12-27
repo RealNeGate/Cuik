@@ -23,11 +23,11 @@ bool tb_coff_parse_init(TB_COFF_Parser* restrict parser) {
     parser->symbol_table = (TB_Slice){
         .data   = &file.data[header->symbol_table],
         .length = header->symbol_count * sizeof(COFF_Symbol)
-    };
+        };
     parser->string_table = (TB_Slice){
         .data   = &file.data[string_table_pos],
         .length = file.length - string_table_pos
-    };
+        };
 
     return true;
 }
@@ -145,6 +145,12 @@ typedef struct {
     uint32_t value;
 } COFF_SymbolBase;
 
+static uint32_t unsafe_read32(uint32_t* x) {
+    uint32_t y;
+    memcpy(&y, x, sizeof(y));
+    return y;
+}
+
 size_t tb_coff_parse_symbol(TB_COFF_Parser* restrict parser, size_t i, TB_ObjectSymbol* restrict out_sym) {
     TB_Slice file = parser->file;
     size_t symbol_size = parser->is_big ? sizeof(COFF_BigSymbol) : sizeof(COFF_Symbol);
@@ -153,25 +159,26 @@ size_t tb_coff_parse_symbol(TB_COFF_Parser* restrict parser, size_t i, TB_Object
         return 0;
     }
 
-    COFF_SymbolBase sym;
-    memcpy(&sym, &parser->symbol_table.data[symbol_offset], sizeof(COFF_SymbolBase));
-    *out_sym = (TB_ObjectSymbol) {
+    COFF_SymbolBase* sym = (COFF_SymbolBase*) &parser->symbol_table.data[symbol_offset];
+    *out_sym = (TB_ObjectSymbol){
         .ordinal = i,
-        .value = sym.value
+        .value = unsafe_read32(&sym->value),
     };
 
     // Parse string table name stuff
-    if (sym.long_name[0] == 0) {
+    uint32_t long0 = unsafe_read32(&sym->long_name[0]);
+    if (long0 == 0) {
         // string table access (read a cstring)
         // TODO(NeGate): bounds check this
-        const uint8_t* data = &parser->string_table.data[sym.long_name[1]];
+        uint32_t long1 = unsafe_read32(&sym->long_name[1]);
+        const uint8_t* data = &parser->string_table.data[long1];
         out_sym->name = (TB_Slice){ data, ideally_fast_strlen((const char*) data) };
     } else {
         out_sym->name.data = &parser->symbol_table.data[symbol_offset];
 
         // normal inplace string
         uint64_t name;
-        memcpy(&name, sym.short_name, 8);
+        memcpy(&name, sym->short_name, 8);
 
         static const uint64_t mask = (~(uint64_t)0) / 255 * (uint64_t)(0);
         uint64_t x = name ^ mask;

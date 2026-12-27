@@ -123,10 +123,7 @@ typedef struct TPool_Thread {
     int inside_io;
     _Atomic int io_pressure;
 
-    uint64_t curr_submit_i;
-    uint64_t last_submit_i;
     uint64_t last_submit_t;
-
     tpool_task_proc* last_run;
 } TPool_Thread;
 
@@ -368,18 +365,15 @@ static void try_submit_io(TPool* pool, TPool_Thread* thread, bool force) {
         uint64_t t = cuik_time_in_nanos();
         uint64_t elapsed = t - thread->last_submit_t;
 
-        int z = estimate_io_load(thread);
-        if (z > (POOL_IO_DEPTH * 1) / 2) {
+        int z = io_uring_sq_ready(&thread->io_ring);
+        if ((z > 64 && elapsed > 500000) || (z > 128)) {
             force = true;
         }
 
-        if ((elapsed > 100000 || force) && thread->curr_submit_i != thread->last_submit_i) {
+        if (force && z > 0) {
             char buf[16];
-            snprintf(buf, 16, "%d", thread->io_pressure);
-            cuikperf_region_start("uring_submit", buf);
-
-            // assert(z < 512);
-            // histo[z] += 1;
+            snprintf(buf, 16, "%d", z);
+            cuikperf_region_start("try_uring_submit", buf);
 
             io_uring_submit(&thread->io_ring);
             if (thread->inside_io < 1 && io_uring_cq_ready(&thread->io_ring) > 64) {
@@ -387,8 +381,6 @@ static void try_submit_io(TPool* pool, TPool_Thread* thread, bool force) {
             }
 
             thread->last_submit_t = t;
-            thread->last_submit_i = thread->curr_submit_i;
-            // printf("SUBMIT!!!\n");
             cuikperf_region_end();
         }
     }
@@ -404,17 +396,16 @@ void tpool_io_sync(TPool* pool) {
         uint64_t t = cuik_time_in_nanos();
         uint64_t elapsed = t - thread->last_submit_t;
 
-        int curr = thread->curr_submit_i;
-        if (curr != thread->last_submit_i) {
+        int z = io_uring_sq_ready(&thread->io_ring);
+        if (z > 0) {
             char buf[16];
-            snprintf(buf, 16, "%d", thread->io_pressure);
-            cuikperf_region_start("uring_submit", buf);
+            snprintf(buf, 16, "%d", z);
+            cuikperf_region_start("force_uring_submit", buf);
 
             int ret = io_uring_submit_and_wait(&thread->io_ring, 1);
             tpool_process_cqes(pool, thread, ret);
 
             thread->last_submit_t = t;
-            thread->last_submit_i = curr;
             cuikperf_region_end();
         } else {
             struct io_uring_cqe* cqe;
@@ -679,8 +670,6 @@ void tpool_io_read(TPool* pool, int fd, size_t offset, size_t size, void* data, 
 
             io_uring_prep_read(sqe, fd, data, size, offset);
             io_uring_sqe_set_data(sqe, &thread->entries[free_i]);
-
-            thread->curr_submit_i++;
             thread->io_stat_tail++;
 
             if (!batch) {

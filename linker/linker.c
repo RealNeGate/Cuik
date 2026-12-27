@@ -88,8 +88,8 @@ static bool namehs_cmp(const void* a, const void* b) {
 static uint32_t symhs_hash(const void* a) {
     const TB_Slice* sym = a;
     // histo1[sym->length > 999 ? 999 : sym->length] += 1;
-    // uint32_t h = tb__murmur3_32(sym->data, sym->length);
-    uint64_t h = xxh_64(sym->data, sym->length, 0);
+    uint32_t h = tb__murmur3_32(sym->data, sym->length);
+    // uint64_t h = xxh_64(sym->data, sym->length, 0);
     return h;
 }
 
@@ -205,7 +205,8 @@ void* tb_linker_moar_mem(size_t size) {
     }
 
     TB_ASSERT(linker_bump_mark - linker_bump_base < (8ull << 30ull));
-    size = (size + 63) & ~63ull;
+    // size = (size + 63) & ~63ull;
+    size = (size + 15) & ~15ull;
 
     char* ptr = linker_bump_mark;
     linker_bump_mark += size;
@@ -213,7 +214,7 @@ void* tb_linker_moar_mem(size_t size) {
 }
 
 void tb_linker_free_mem(void* ptr, size_t size) {
-    size = (size + 63) & ~63ull;
+    size = (size + 15) & ~15ull;
 
     char* tail = ((char*) ptr) + size;
     if (tail == linker_bump_mark) {
@@ -322,6 +323,9 @@ static void bcache_issue_raw_read2(TB_Linker* l, BCache_File* file, uint32_t fir
                 while (fresh) {
                     size_t j = __builtin_ffsll(fresh) - 1;
                     size_t width = fresh == UINT64_MAX ? 64 : __builtin_ffsll(~(fresh >> j)) - 1;
+                    /* if (width > 64) {
+                    width = 64;
+                    } */
 
                     uint64_t block = i*64 + j;
                     uint64_t group_mask = UINT64_MAX >> (64 - width);
@@ -458,7 +462,7 @@ bool tb_linker_input_fn(TB_Linker* l, BCache_Job* job, void* arg) {
 
     TB_Slice name = tb_linker_get_base_name(obj->name);
 
-    #if 1
+    #if 0
     char foo[256];
     int n = snprintf(foo, 256, "step: %.*s", (int) name.length, name.data);
     foo[255] = 0;
@@ -885,7 +889,7 @@ void tb_linker_print_map(TB_Linker* l) {
         printf("%*s", len < 80 ? 80 - len : 1, "");
         if (sym->tag == TB_LINKER_SYMBOL_NORMAL || sym->tag == TB_LINKER_SYMBOL_COMDAT) {
             print_name(sym->normal.piece->obj->name);
-            printf(" (%#"PRIx64")", sym->normal.piece->order);
+            printf(" (%#"PRIx32")", sym->normal.piece->order);
         } else if (sym->tag == TB_LINKER_SYMBOL_IMPORT) {
             printf(" (%"PRIx32", %d)", trampoline_rva + sym->import.ds_address, sym->import.thunk_id);
         }
@@ -1492,7 +1496,7 @@ void tb_linker_lazy_resolve(TB_Linker* l, TB_LinkerSymbol* sym) {
         return;
     }
 
-    #if 0
+    #if 1
     cuikperf_region_start("lazy resolve", NULL);
     log_info("Load object file at %d:%zu (for %.*s)", lib->header.file->fd, offset, (int) sym->name.length, sym->name.data);
     tb_linker_issue_prefetch(obj->linker, obj);
@@ -1646,8 +1650,14 @@ static int compare_linker_pieces(const void* a, const void* b) {
     const TB_LinkerSectionPiece* sec_a = *(const TB_LinkerSectionPiece**) a;
     const TB_LinkerSectionPiece* sec_b = *(const TB_LinkerSectionPiece**) b;
 
-    if (sec_a->order < sec_b->order) return -1;
-    if (sec_a->order > sec_b->order) return  1;
+    if (sec_a->obj->time != sec_b->obj->time) {
+        return sec_a->obj->time < sec_b->obj->time ? -1 : 1;
+    }
+
+    if (sec_a->order != sec_b->order) {
+        return sec_a->order < sec_b->order ? -1 : 1;
+    }
+
     return 0;
 }
 
@@ -1884,8 +1894,8 @@ bool tb_linker_layout(TB_Linker* l) {
 ////////////////////////////////
 // Mark phase
 ////////////////////////////////
-TB_LinkerSymbol* tb__linker_module_find_reloc_target(TB_Linker* l, TB_LinkerSectionPiece* p, size_t i) {
-    const TB_LinkerReloc* relocs = p->relocs;
+TB_LinkerSymbol* tb__linker_module_find_reloc_target(TB_Linker* l, TB_LinkerSectionPiece* p, void* reloc_ptr, size_t i) {
+    const TB_LinkerReloc* relocs = reloc_ptr;
     return tb_linker_root_symbol(l, relocs[i].target);
 }
 
@@ -2095,7 +2105,7 @@ static bool tb_linker_mark_job(TB_Linker* l, BCache_Job* job, void* arg) {
         tb_linker_mark_visit_sync(ctx, l, p);
 
         assert(p->obj != NULL);
-        assert(p->relocs != NULL || p->reloc_size == 0);
+        assert(p->reloc_count == 0);
 
         // Walking the relocation tables is an interruptable job because it's
         // so I/O heavy.
@@ -2103,10 +2113,14 @@ static bool tb_linker_mark_job(TB_Linker* l, BCache_Job* job, void* arg) {
         size_t tail  = entry->tail;
         size_t limit = entry->limit;
 
+        void* relocs = &p->obj->file->raw_map[p->reloc_pos];
+        size_t reloc_entry_size = sizeof(COFF_ImageReloc);
+        size_t reloc_size = limit * reloc_entry_size;
+
         // Wait for relocation table to appear, maybe we wanna split this read...
         if (1 && tail != limit) {
             size_t base = p->reloc_pos & -RELOC_ALIGNMENT;
-            size_t end  = (p->reloc_pos + p->reloc_size + RELOC_ALIGNMENT - 1) & -RELOC_ALIGNMENT;
+            size_t end  = (p->reloc_pos + reloc_size + RELOC_ALIGNMENT - 1) & -RELOC_ALIGNMENT;
             if (end > p->obj->file->size) {
                 end = p->obj->file->size;
             }
@@ -2133,7 +2147,6 @@ static bool tb_linker_mark_job(TB_Linker* l, BCache_Job* job, void* arg) {
                 entry->i = kid_i;
                 entry->tail = tail;
 
-                size_t reloc_entry_size = sizeof(COFF_ImageReloc);
                 size_t offset = p->reloc_pos + kid_i*reloc_entry_size;
                 size_t size   = (tail - kid_i)*reloc_entry_size;
 
@@ -2148,7 +2161,7 @@ static bool tb_linker_mark_job(TB_Linker* l, BCache_Job* job, void* arg) {
 
             // Batch processing
             while (kid_i < tail) {
-                TB_LinkerSymbol* sym = find_reloc_target(l, p, kid_i++);
+                TB_LinkerSymbol* sym = find_reloc_target(l, p, relocs, kid_i++);
                 TB_LinkerSectionPiece* sym_piece = tb_linker_mark_symbol(l, sym);
                 if (sym_piece != NULL && p != sym_piece && tb_linker_mark_push(ctx, l, sym_piece)) {
                     entry->i = kid_i;
@@ -2278,8 +2291,8 @@ static int32_t resolve_reloc(TB_LinkerSymbol* sym, TB_ObjectRelocType type, uint
     }
 }
 
-void tb__linker_module_parse_reloc(TB_Linker* l, TB_LinkerSectionPiece* p, size_t reloc_i, TB_LinkerReloc* out_reloc) {
-    const TB_LinkerReloc* relocs = p->relocs;
+void tb__linker_module_parse_reloc(TB_Linker* l, TB_LinkerSectionPiece* p, void* reloc_ptr, size_t reloc_i, TB_LinkerReloc* out_reloc) {
+    const TB_LinkerReloc* relocs = reloc_ptr;
     *out_reloc = relocs[reloc_i];
 }
 
@@ -2290,10 +2303,11 @@ size_t tb_linker_apply_reloc(TB_Linker* l, TB_LinkerSectionPiece* p, uint8_t* ou
     RelocParser parse_reloc = l->vtbl.parse_reloc;
     #endif
 
+    void* relocs = &p->obj->file->raw_map[p->reloc_pos];
     size_t reloc_len = p->reloc_count;
     while (reloc_i < reloc_len) {
         TB_LinkerReloc rel;
-        parse_reloc(l, p, reloc_i, &rel);
+        parse_reloc(l, p, relocs, reloc_i, &rel);
 
         int rel_size = rel.type == TB_OBJECT_RELOC_ADDR64 ? 8 : 4;
 
@@ -2349,14 +2363,16 @@ size_t tb_linker_apply_reloc(TB_Linker* l, TB_LinkerSectionPiece* p, uint8_t* ou
 // has_zero is when we know the output buffer is already zeroed
 static void tb_linker_export_piece(TB_Linker* l, TB_LinkerSectionPiece* p, uint8_t* out, bool has_zero) {
     size_t section_rva = tb_linker_section_rva(p->parent);
-    size_t buffer_size = p->buffer_size;
+    size_t buffer_size = 0;
 
     if (p->kind == PIECE_BUFFER) {
-        memcpy(out, p->buffer, buffer_size);
+        buffer_size = p->buf_size;
+        memcpy(out, p->buf, p->buf_size);
     } else if (p->kind == PIECE_FILE) {
         // grab from cache
+        buffer_size = p->file_size;
         TB_LinkerObject* obj = p->obj;
-        memcpy(out, &obj->file->raw_map[p->file_offset], buffer_size);
+        memcpy(out, &obj->file->raw_map[p->file_offset], p->file_size);
     }
 
     // zero the remaining space (or CC if it's code)
@@ -2407,7 +2423,7 @@ static bool tb_linker_export_job(TB_Linker* l, BCache_Job* job, void* arg) {
 
         size_t section_rva = tb_linker_section_rva(p->parent);
         size_t section_file_offset = tb_linker_section_file_pos(p->parent);
-        size_t buffer_size = p->buffer_size;
+        size_t buffer_size = p->kind == PIECE_BUFFER ? p->buf_size : p->file_size;
         uint8_t* out = &l->output[section_file_offset + p->offset];
 
         if (p->kind == PIECE_FILE) {
@@ -2439,7 +2455,7 @@ static bool tb_linker_export_job(TB_Linker* l, BCache_Job* job, void* arg) {
                 ctx->head = head = tail;
             }
         } else if (p->kind == PIECE_BUFFER) {
-            memcpy(out, p->buffer, buffer_size);
+            memcpy(out, p->buf, buffer_size);
         }
 
         // fill in the padding space, since the mapped output buffer is already
