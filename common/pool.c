@@ -479,9 +479,8 @@ static void issue_load(TPool* pool, TPool_Thread* current_thread) {
                     finished_tasks += 1;
                 }
                 cuikperf_region_end();
+                try_submit_io(pool, current_thread, true);
             }
-
-            try_submit_io(pool, current_thread, true);
 
             // Run tasks that don't add I/O until we've drained CQEs.
             snprintf(buf, 32, "%d, %d", io_uring_sq_ready(&current_thread->io_ring), io_uring_cq_ready(&current_thread->io_ring));

@@ -27,53 +27,62 @@ static void process_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj
 static bool step_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj, TB_Slice prefetch) {
     BCache_File* file = obj->file;
     size_t file_header_offset = obj->offset;
+    bool no_more_reads = job->no_more_reads;
 
-    switch (job->state) {
-        case 0: {
-            // Object file:
-            //   Load symbol table and string table (which takes up the remainder of the
-            //   file after the symbols).
-            size_t header_size;
-            if (obj->is_big) {
-                assert(prefetch.length >= sizeof(COFF_BigHeader));
+    if (job->state == 0) {
+        // Object file:
+        //   Load symbol table and string table (which takes up the remainder of the
+        //   file after the symbols).
+        size_t header_size;
+        if (obj->is_big) {
+            assert(prefetch.length >= sizeof(COFF_BigHeader));
 
-                COFF_BigHeader header;
-                memcpy(&header, prefetch.data, sizeof(header));
-                header_size = sizeof(header);
+            COFF_BigHeader header;
+            memcpy(&header, prefetch.data, sizeof(header));
+            header_size = sizeof(header);
 
-                obj->symbol_count     = header.symbol_count;
-                obj->symbol_table_pos = header.symbol_table;
-                obj->section_count    = header.section_count;
-            } else {
-                assert(prefetch.length >= sizeof(COFF_FileHeader));
+            obj->symbol_count     = header.symbol_count;
+            obj->symbol_table_pos = header.symbol_table;
+            obj->section_count    = header.section_count;
+        } else {
+            assert(prefetch.length >= sizeof(COFF_FileHeader));
 
-                COFF_FileHeader header;
-                memcpy(&header, prefetch.data, sizeof(header));
-                header_size = sizeof(header);
+            COFF_FileHeader header;
+            memcpy(&header, prefetch.data, sizeof(header));
+            header_size = sizeof(header);
 
-                obj->symbol_count     = header.symbol_count;
-                obj->symbol_table_pos = header.symbol_table;
-                obj->section_count    = header.section_count;
-            }
-
-            size_t size_of_section_headers = obj->section_count * sizeof(COFF_SectionHeader);
-            assert(header_size + size_of_section_headers <= obj->size);
-            JOB_READ(1, file_header_offset + header_size, size_of_section_headers, &obj->sections);
+            obj->symbol_count     = header.symbol_count;
+            obj->symbol_table_pos = header.symbol_table;
+            obj->section_count    = header.section_count;
         }
+        obj->sections = &file->raw_map[file_header_offset + header_size];
+        obj->symbol_table = &file->raw_map[file_header_offset + obj->symbol_table_pos];
 
-        case 1: {
-            size_t symstr_table_size = obj->size - obj->symbol_table_pos;
+        size_t size_of_section_headers = obj->section_count * sizeof(COFF_SectionHeader);
+        assert(header_size + size_of_section_headers <= obj->size);
+        if (obj->size < 16384) {
             job->no_more_reads = true;
-            JOB_READ(2, file_header_offset + obj->symbol_table_pos, symstr_table_size, &obj->symbol_table);
-        }
-
-        case 2: {
-            process_obj_file(l, job, obj);
-            return true;
+            JOB_READ(2, file_header_offset, obj->size, NULL);
+        } else {
+            JOB_READ(1, file_header_offset + header_size, size_of_section_headers, NULL);
         }
     }
 
-    tb_todo();
+    if (job->state == 1) {
+        size_t symstr_table_size = obj->size - obj->symbol_table_pos;
+        job->no_more_reads = true;
+        JOB_READ(2, file_header_offset + obj->symbol_table_pos, symstr_table_size, NULL);
+    }
+
+    if (no_more_reads != job->no_more_reads) {
+        void* args[2] = { l, job };
+        tpool_add_task2(l->jobs.pool, job->no_more_reads, bcache_job_forward, 2, args);
+        return false;
+    }
+
+    assert(job->state == 2);
+    process_obj_file(l, job, obj);
+    return true;
 }
 
 typedef struct {
@@ -442,10 +451,13 @@ static bool strsuffix(const uint8_t* str, const char* suf, size_t len) {
 
 static bool pe_linker_parse_directives(TB_Linker* l, BCache_Job* job, void* arg) {
     COFF_SectionHeader* sec = arg;
-    cuikperf_region_start("directives", NULL);
+    ParseDirective* dir = (ParseDirective*) job->extra;
+
+    char buf[32];
+    snprintf(buf, 32, "%zu", (dir->size + 4095) / 4096);
+    cuikperf_region_start("directives", buf);
 
     BCache_File* file = job->file;
-    ParseDirective* dir = (ParseDirective*) job->extra;
 
     const uint8_t* curr = arg;
     const uint8_t* end_directive = curr + dir->size;

@@ -677,10 +677,7 @@ void tb_linker_issue_prefetch(TB_Linker* l, TB_LinkerObject* obj) {
 ////////////////////////////////
 // Array reader
 ////////////////////////////////
-static size_t smin(size_t a, size_t b) { return a < b ? a : b; }
-static size_t smax(size_t a, size_t b) { return a > b ? a : b; }
-
-enum { ARRAY_READER_MUNCH = 16*1024 };
+enum { ARRAY_READER_MUNCH = 16*1024, ARRAY_READER_INITIAL_PREFETCH = 16*1024 };
 
 void bcache_array_reader_init(BCache_ArrayReader* reader, BCache_File* file, size_t offset, size_t size) {
     *reader = (BCache_ArrayReader){
@@ -689,7 +686,7 @@ void bcache_array_reader_init(BCache_ArrayReader* reader, BCache_File* file, siz
         .tail = offset,
         .limit = offset + size,
         .munch = ARRAY_READER_MUNCH,
-        .ra_dist = ARRAY_READER_MUNCH,
+        .ra_dist = ARRAY_READER_INITIAL_PREFETCH,
     };
 }
 
@@ -699,7 +696,8 @@ void bcache_array_reader_seek(TB_Linker* l, BCache_ArrayReader* reader, BCache_J
     if (pos > reader->tail) {
         reader->la_index = 0;
         reader->ra_index = 0;
-        reader->ra_dist = ARRAY_READER_MUNCH;
+        reader->ra_dist = ARRAY_READER_INITIAL_PREFETCH;
+        reader->tail = pos;
     }
     reader->head = pos;
 }
@@ -717,16 +715,11 @@ bool bcache_array_reader_consume(TB_Linker* l, BCache_ArrayReader* reader, BCach
         size_t read_end   = next_tail;
         // Align to blocks
         read_start = read_start & -FILE_BLOCK_SIZE;
-        read_end   = (read_end + FILE_BLOCK_SIZE - 1) & -FILE_BLOCK_SIZE;
-        reader->tail = next_tail;
+        read_end   = (read_end + FILE_BLOCK_SIZE) & -FILE_BLOCK_SIZE;
+        reader->tail = read_end;
 
         // Prefetch
         if (read_end >= reader->la_index) {
-            reader->ra_dist *= 2;
-            if (reader->ra_dist > LINKER_MAX_READAHEAD) {
-                reader->ra_dist = LINKER_MAX_READAHEAD;
-            }
-
             size_t prefetch_start = smax(reader->ra_index, read_end);
             size_t prefetch_end   = smin(prefetch_start + reader->ra_dist, reader->limit);
             // Update readahead window
@@ -736,15 +729,22 @@ bool bcache_array_reader_consume(TB_Linker* l, BCache_ArrayReader* reader, BCach
             prefetch_start = prefetch_start & -FILE_BLOCK_SIZE;
             prefetch_end   = (prefetch_end + FILE_BLOCK_SIZE - 1) & -FILE_BLOCK_SIZE;
 
-            // printf("PREF %zu, %zu (%zu)\n", prefetch_start / FILE_BLOCK_SIZE, prefetch_end / FILE_BLOCK_SIZE, (prefetch_end - prefetch_start) / FILE_BLOCK_SIZE);
-            cuikperf_region_start("prefetch", NULL);
-            bcache_issue_raw_read2(l, reader->file, prefetch_start / FILE_BLOCK_SIZE, prefetch_end / FILE_BLOCK_SIZE, true);
-            cuikperf_region_end();
+            if (prefetch_end > prefetch_start) {
+                // printf("PREF %zu, %zu (%zu)\n", prefetch_start / FILE_BLOCK_SIZE, prefetch_end / FILE_BLOCK_SIZE, (prefetch_end - prefetch_start) / FILE_BLOCK_SIZE);
+                cuikperf_region_start("prefetch", NULL);
+                bcache_issue_raw_read2(l, reader->file, prefetch_start / FILE_BLOCK_SIZE, prefetch_end / FILE_BLOCK_SIZE, true);
+                cuikperf_region_end();
+            }
+
+            reader->ra_dist *= 2;
+            if (reader->ra_dist > LINKER_MAX_READAHEAD) {
+                reader->ra_dist = LINKER_MAX_READAHEAD;
+            }
         }
 
         // Immediate ask for more bytes
         bool v = tb_linker_job_read_FAST(l, job, read_start, read_end - read_start, NULL);
-        // printf("READ %zu, %zu (%d)\n", read_start / FILE_BLOCK_SIZE, read_end / FILE_BLOCK_SIZE, v);
+        // printf("READ %zu, %zu (%c)\n", read_start / FILE_BLOCK_SIZE, read_end / FILE_BLOCK_SIZE, v ? 'Y' : 'N');
         if (!v) {
             return false;
         }
@@ -1033,6 +1033,7 @@ static void linker_job_find_lib(TPool* pool, void** args) {
 
     lib_file->header.size = size;
     lib_file->header.file = bcache_open(fd, size);
+    bcache_array_reader_init(&lib_file->reader, lib_file->header.file, 8, lib_file->header.size);
 
     log_info("Loading input: %s %p %d %p", resolved_path, lib_file->header.file, fd, lib_file->header.file->raw_map);
     tb_linker_issue_prefetch(l, &lib_file->header);

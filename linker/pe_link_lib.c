@@ -32,23 +32,6 @@ static size_t ideally_fast_skip16(const char* strtab, int limit, size_t str_head
     return str_head;
 }
 
-static void add_lazy_sym(TB_Linker* l, TB_LinkerArchive* lib, const char* name, size_t length, size_t offset_index, size_t symbol_i) {
-    #if 0
-    // printf("SYMBOL %zu | %zu | %#x | %s\n", symbol_i, offset_index, lib->members[offset_index], name);
-    printf("        1 %s\n", name);
-    #endif
-
-    assert(offset_index < lib->member_count);
-    assert(lib->members[offset_index] < lib->header.file->size);
-    TB_LinkerSymbol* s = tb_linker_moar_mem(sizeof(TB_LinkerSymbol));
-    *s = (TB_LinkerSymbol){
-        .name   = { (const uint8_t*) name, length },
-        .tag    = TB_LINKER_SYMBOL_LAZY,
-        .lazy   = { NULL, lib, lib->members[offset_index] },
-    };
-    s = tb_linker_symbol_insert(l, s, true);
-}
-
 // static void process_lib_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj);
 static bool step_lib_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj, TB_Slice prefetch) {
     BCache_File* file = obj->file;
@@ -57,17 +40,15 @@ static bool step_lib_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj, T
     assert(obj->offset == 0 && "No nested libs... yet?");
     TB_LinkerArchive* lib = (TB_LinkerArchive*) obj;
 
-    bcache_array_reader_init(&lib->reader, &lib->header.file, 8, lib->header.size);
-    bcache_array_reader_seek(l, &lib->reader, job, 0);
-    bcache_array_reader_consume(l, &lib->reader, job, sizeof(COFF_ArchiveMemberHeader) + PREFETCH_BLOCK_SIZE, false);
-
     // Iterate all archive members, we'll be immediately loading all symbols
     // in a weak sense right now.
     while (lib->member_pos < lib->header.size) {
         size_t limit = lib->member_pos + sizeof(COFF_ArchiveMemberHeader) + PREFETCH_BLOCK_SIZE;
         if (limit > lib->header.size) { limit = lib->header.size; }
         if (limit - lib->member_pos < sizeof(COFF_ArchiveMemberHeader)) { break; }
-        if (!tb_linker_job_read_FAST(l, job, lib->member_pos, limit - lib->member_pos, NULL)) {
+
+        bcache_array_reader_seek(l, &lib->reader, job, lib->member_pos);
+        if (!bcache_array_reader_consume(l, &lib->reader, job, limit - lib->member_pos, false)) {
             return false;
         }
 
@@ -75,6 +56,9 @@ static bool step_lib_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj, T
         bool is_first_or_second = header->name[0] == '/' && header->name[1] == ' ';
         bool is_longnames       = header->name[0] == '/' && header->name[1] == '/' && header->name[2] == ' ';
         size_t content_length = tb__parse_decimal_int(sizeof(header->size), header->size);
+        if (!bcache_array_reader_consume(l, &lib->reader, job, content_length, false)) {
+            return false;
+        }
 
         size_t next_member_pos = lib->member_pos + sizeof(COFF_ArchiveMemberHeader) + content_length;
         next_member_pos = (next_member_pos + 1) & ~1;

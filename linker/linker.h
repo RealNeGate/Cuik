@@ -34,7 +34,7 @@ enum {
     // should at least be 60 (archive member header) + 20 (COFF header), rounded
     // to the next pow2.
     PREFETCH_BLOCK_SIZE = 4096 - 60,
-    FILE_BLOCK_SIZE     = 4*1024,
+    FILE_BLOCK_SIZE     = 16*1024,
 
     LINKER_MAX_READAHEAD = 256 * 1024,
 };
@@ -151,6 +151,9 @@ struct TB_LinkerObject {
         size_t section_count;
         size_t symbol_table_pos;
         uint8_t* symbol_table;
+
+        // Symbol stream
+        // BCache_ArrayReader reader;
     };
 
     #ifdef CONFIG_HAS_TB
@@ -494,6 +497,9 @@ extern thread_local int linker_thread_id;
 extern thread_local bool linker_thread_init;
 extern thread_local TB_Arena linker_tmp_arena;
 extern thread_local TB_Arena linker_perm_arena;
+
+static size_t smin(size_t a, size_t b) { return a < b ? a : b; }
+static size_t smax(size_t a, size_t b) { return a > b ? a : b; }
 
 void tb_linker_unresolved_sym(TB_Linker* l, TB_Slice name);
 
