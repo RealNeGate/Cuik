@@ -678,7 +678,6 @@ static DynArray(PE_BaseReloc) find_base_relocs(TB_Linker* l) {
 #define WRITE(data, size) (memcpy(&output[write_pos], data, size), write_pos += (size))
 static bool pe_export(TB_Linker* l, const char* file_name) {
     cuikperf_region_start("linker", NULL);
-    tb_linker_complete_appends(l);
 
     {
         // Populate with special symbols

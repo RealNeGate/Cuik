@@ -40,38 +40,30 @@ static bool step_lib_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj, T
     assert(obj->offset == 0 && "No nested libs... yet?");
     TB_LinkerArchive* lib = (TB_LinkerArchive*) obj;
 
-    // Iterate all archive members, we'll be immediately loading all symbols
-    // in a weak sense right now.
-    while (lib->member_pos < lib->header.size) {
-        size_t limit = lib->member_pos + sizeof(COFF_ArchiveMemberHeader) + PREFETCH_BLOCK_SIZE;
-        if (limit > lib->header.size) { limit = lib->header.size; }
-        if (limit - lib->member_pos < sizeof(COFF_ArchiveMemberHeader)) { break; }
-
-        bcache_array_reader_seek(l, &lib->reader, job, lib->member_pos);
-        if (!bcache_array_reader_consume(l, &lib->reader, job, limit - lib->member_pos, false)) {
+    while (lib->reader.head < lib->reader.limit) {
+        if (!bcache_array_reader_consume(l, &lib->reader, job, 16*1024, false)) {
             return false;
+        }
+
+        // Wait until we can grab the entire member header
+        size_t member_header_top = lib->member_pos + sizeof(COFF_ArchiveMemberHeader);
+        if (member_header_top > lib->reader.head) {
+            continue;
         }
 
         COFF_ArchiveMemberHeader* header = (COFF_ArchiveMemberHeader*) &raw_map[lib->member_pos];
         bool is_first_or_second = header->name[0] == '/' && header->name[1] == ' ';
         bool is_longnames       = header->name[0] == '/' && header->name[1] == '/' && header->name[2] == ' ';
         size_t content_length = tb__parse_decimal_int(sizeof(header->size), header->size);
-        if (!bcache_array_reader_consume(l, &lib->reader, job, content_length, false)) {
-            return false;
-        }
 
         size_t next_member_pos = lib->member_pos + sizeof(COFF_ArchiveMemberHeader) + content_length;
         next_member_pos = (next_member_pos + 1) & ~1;
 
-        // Don't process first or second archive members
-        bool yield = false;
         if (is_longnames) {
             lib->longnames_base = lib->member_pos + sizeof(COFF_ArchiveMemberHeader);
             lib->longnames_size = content_length;
-            if (!tb_linker_job_read_FAST(l, job, lib->longnames_base, content_length, NULL)) {
-                lib->member_pos = next_member_pos;
-                return false;
-            }
+            lib->member_pos = next_member_pos;
+            continue;
         } else if (memcmp(header->name, "/<XFGHASHMAP>/  ", 16) == 0) {
             // Skip XFGHASHMAP, has something to do with Win11 control flow guards? idk, idc
         } else if (!is_first_or_second) {
@@ -113,9 +105,10 @@ static bool step_lib_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj, T
             }
         }
 
+        // We're only looking to skim the headers
+        bcache_array_reader_seek(l, &lib->reader, job, next_member_pos);
         lib->member_pos = next_member_pos;
     }
-
     return true;
 }
 

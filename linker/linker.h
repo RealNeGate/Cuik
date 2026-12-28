@@ -34,9 +34,9 @@ enum {
     // should at least be 60 (archive member header) + 20 (COFF header), rounded
     // to the next pow2.
     PREFETCH_BLOCK_SIZE = 4096 - 60,
-    FILE_BLOCK_SIZE     = 16*1024,
+    FILE_BLOCK_SIZE     = 4*1024,
 
-    LINKER_MAX_READAHEAD = 256 * 1024,
+    LINKER_MAX_READAHEAD = 128 * 1024,
 };
 
 typedef void TB_LinkerAppendFn(TPool* pool, void** args);
@@ -105,8 +105,7 @@ struct BCache_Job {
 
 typedef struct {
     // Window of available space
-    size_t head, tail;
-    size_t munch, limit;
+    size_t head, tail, limit;
 
     // Readahead system
     BCache_File* file;
@@ -124,6 +123,10 @@ bool bcache_array_reader_consume(TB_Linker* l, BCache_ArrayReader* reader, BCach
 typedef struct {
     _Atomic(BCache_Job*) entries[BCACHE_MAX_SNOOPERS];
 } BCache;
+
+typedef struct {
+    size_t offset, size;
+} TB_LinkerDirective;
 
 // basically an object file or a library
 struct TB_LinkerObject {
@@ -151,6 +154,9 @@ struct TB_LinkerObject {
         size_t section_count;
         size_t symbol_table_pos;
         uint8_t* symbol_table;
+
+        DynArray(TB_LinkerSymbol*) globals;
+        DynArray(TB_LinkerDirective) directives;
 
         // Symbol stream
         // BCache_ArrayReader reader;
@@ -321,9 +327,10 @@ typedef enum TB_LinkerSymbolTag {
 } TB_LinkerSymbolTag;
 
 typedef enum TB_LinkerSymbolFlags {
-    TB_LINKER_SYMBOL_WEAK   = 1,
-    TB_LINKER_SYMBOL_USED   = 2,
-    TB_LINKER_SYMBOL_GLOBAL = 4,
+    TB_LINKER_SYMBOL_WEAK    = 1,
+    TB_LINKER_SYMBOL_USED    = 2,
+    TB_LINKER_SYMBOL_GLOBAL  = 4,
+    TB_LINKER_SYMBOL_ARCHIVE = 8,
 } TB_LinkerSymbolFlags;
 
 typedef enum {

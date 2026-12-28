@@ -253,6 +253,12 @@ static void bcache_job_unlock(BCache_Job* job) {
 
 static _Atomic int track_a, track_b, track_c;
 
+static void region_start(const char* label, int x) {
+    char buf[32];
+    snprintf(buf, 32, "%d", x);
+    cuikperf_region_start(label, buf);
+}
+
 void bcache_job_forward(TPool* pool, void** args) {
     TB_Linker* l    = args[0];
     BCache_Job* job = args[1];
@@ -330,10 +336,11 @@ static void bcache_issue_raw_read2(TB_Linker* l, BCache_File* file, uint32_t fir
                 while (fresh) {
                     size_t j = __builtin_ffsll(fresh) - 1;
                     size_t width = fresh == UINT64_MAX ? 64 : __builtin_ffsll(~(fresh >> j)) - 1;
-                    if (width > 16) {
-                        width = 16;
+                    if (width > 64) {
+                        width = 64;
                     }
 
+                    region_start("issue", width);
                     uint64_t block = i*64 + j;
                     uint64_t group_mask = UINT64_MAX >> (64 - width);
                     assert(block < file->block_count);
@@ -347,6 +354,7 @@ static void bcache_issue_raw_read2(TB_Linker* l, BCache_File* file, uint32_t fir
 
                     l->jobs.count += 1;
                     tpool_io_read(l->jobs.pool, file->fd, offset, width*FILE_BLOCK_SIZE, buf, bcache_block_response, l, file, NULL, true);
+                    cuikperf_region_end();
                 }
                 break;
             }
@@ -652,7 +660,7 @@ void tb_linker_job_file(BCache_Job* job, BCache_File* file) {
 
 void tb_linker_issue_prefetch(TB_Linker* l, TB_LinkerObject* obj) {
     // If there's too much stuff in motion, just push to worker and queue IO later
-    if (0 && tpool_is_high_io_load(l->jobs.pool)) {
+    if (1) { // && tpool_is_high_io_load(l->jobs.pool)) {
         BCache_Job* job = tb_linker_job_new(l, obj->file, bcache_read_defer, obj, 0);
 
         void* args[2] = { l, job };
@@ -677,7 +685,7 @@ void tb_linker_issue_prefetch(TB_Linker* l, TB_LinkerObject* obj) {
 ////////////////////////////////
 // Array reader
 ////////////////////////////////
-enum { ARRAY_READER_MUNCH = 16*1024, ARRAY_READER_INITIAL_PREFETCH = 16*1024 };
+enum { ARRAY_READER_MUNCH = 8*1024, ARRAY_READER_INITIAL_PREFETCH = 16*1024 };
 
 void bcache_array_reader_init(BCache_ArrayReader* reader, BCache_File* file, size_t offset, size_t size) {
     *reader = (BCache_ArrayReader){
@@ -685,7 +693,6 @@ void bcache_array_reader_init(BCache_ArrayReader* reader, BCache_File* file, siz
         .head = offset,
         .tail = offset,
         .limit = offset + size,
-        .munch = ARRAY_READER_MUNCH,
         .ra_dist = ARRAY_READER_INITIAL_PREFETCH,
     };
 }
@@ -706,7 +713,7 @@ bool bcache_array_reader_consume(TB_Linker* l, BCache_ArrayReader* reader, BCach
     size_t next_head = smin(reader->head + size, reader->limit);
     if ((force || next_head > reader->tail) && reader->tail < reader->limit) {
         // Must fit latest access
-        size_t next_tail = smax(next_head, reader->tail + reader->munch);
+        size_t next_tail = smax(next_head, reader->tail + ARRAY_READER_MUNCH);
         // Must not cross limit
         next_tail = smin(next_tail, reader->limit);
 
@@ -730,7 +737,7 @@ bool bcache_array_reader_consume(TB_Linker* l, BCache_ArrayReader* reader, BCach
             prefetch_end   = (prefetch_end + FILE_BLOCK_SIZE - 1) & -FILE_BLOCK_SIZE;
 
             if (prefetch_end > prefetch_start) {
-                // printf("PREF %zu, %zu (%zu)\n", prefetch_start / FILE_BLOCK_SIZE, prefetch_end / FILE_BLOCK_SIZE, (prefetch_end - prefetch_start) / FILE_BLOCK_SIZE);
+                //printf("PREF %zu, %zu (%zu)\n", prefetch_start / FILE_BLOCK_SIZE, prefetch_end / FILE_BLOCK_SIZE, (prefetch_end - prefetch_start) / FILE_BLOCK_SIZE);
                 cuikperf_region_start("prefetch", NULL);
                 bcache_issue_raw_read2(l, reader->file, prefetch_start / FILE_BLOCK_SIZE, prefetch_end / FILE_BLOCK_SIZE, true);
                 cuikperf_region_end();
@@ -744,7 +751,7 @@ bool bcache_array_reader_consume(TB_Linker* l, BCache_ArrayReader* reader, BCach
 
         // Immediate ask for more bytes
         bool v = tb_linker_job_read_FAST(l, job, read_start, read_end - read_start, NULL);
-        // printf("READ %zu, %zu (%c)\n", read_start / FILE_BLOCK_SIZE, read_end / FILE_BLOCK_SIZE, v ? 'Y' : 'N');
+        //printf("READ %zu, %zu (%c)\n", read_start / FILE_BLOCK_SIZE, read_end / FILE_BLOCK_SIZE, v ? 'Y' : 'N');
         if (!v) {
             return false;
         }
@@ -816,7 +823,7 @@ TB_Linker* tb_linker_create(TB_ExecutableType exe, TB_Arch arch, TPool* tp) {
         l->sections = nbhs_alloc(16);
         l->imports  = nbhs_alloc(256);
         l->libs     = nbhs_alloc(32);
-        l->objects  = nbhs_alloc(256);
+        l->objects  = nbhs_alloc(10000);
         l->unresolved_symbols = nbhs_alloc(16);
     }
 
@@ -998,6 +1005,13 @@ void tb_linker_forward_input(TPool* pool, void** args) {
 
     obj->size = size;
     obj->file = bcache_open(fd, size);
+
+    TB_LinkerObject* k = objhs_intern(&l->objects, obj);
+    if (obj != k) {
+        printf("DOUBLE OBJECT FILE!!!\n");
+        abort();
+    }
+
     tb_linker_issue_prefetch(l, obj);
 
     done:
@@ -1128,11 +1142,16 @@ void tb_linker_barrier(TB_Linker* l) {
     cuikperf_region_end();
 }
 
+#include "linker_resolve.c"
+
 void tb_linker_complete_appends(TB_Linker* l) {
     cuikperf_region_start("complete", NULL);
     bool repeat;
     do {
+        // Process input files
         tb_linker_barrier(l);
+        // Resolve lazy syms and COMDAT
+        tb_linker_resolve_syms(l);
 
         log_info("LINKER BARRIER!");
 
@@ -1450,26 +1469,25 @@ static bool tb_linker_symbol_merge(TB_Linker* l, TB_LinkerSymbol* a, TB_LinkerSy
             // symbol collision if we're overriding something that's
             // not a forward ref.
             case TB_LINKER_SYMBOL_NORMAL: {
-                bool a_in_lib = a->normal.piece->obj->parent;
-                bool b_in_lib = b->normal.piece->obj->parent;
+                bool a_in_lib = a->flags & TB_LINKER_SYMBOL_ARCHIVE;
+                bool b_in_lib = b->flags & TB_LINKER_SYMBOL_ARCHIVE;
+                if (!a_in_lib && !b_in_lib) {
+                    mtx_lock(&l->lock);
+                    printf("\x1b[31merror\x1b[0m: symbol collision: %.*s\n", (int) b->name.length, b->name.data);
+                    printf("  old: "); print_name(a->normal.piece->obj->name); if (a->normal.piece->obj->parent) {
+                        printf("(");
+                        print_name(a->normal.piece->obj->parent->name);
+                        printf(")");
+                    } printf("\n");
+                    printf("  new: "); print_name(b->normal.piece->obj->name); if (b->normal.piece->obj->parent) {
+                        printf("(");
+                        print_name(b->normal.piece->obj->parent->name);
+                        printf(")");
+                    } printf("\n");
+                    mtx_unlock(&l->lock);
+                    return false;
+                }
                 return a_in_lib < b_in_lib;
-
-                #if 0
-                mtx_lock(&l->lock);
-                printf("\x1b[31merror\x1b[0m: symbol collision: %.*s\n", (int) b->name.length, b->name.data);
-                printf("  old: "); print_name(a->normal.piece->obj->name); if (a->normal.piece->obj->parent) {
-                    printf("(");
-                    print_name(a->normal.piece->obj->parent->name);
-                    printf(")");
-                } printf("\n");
-                printf("  new: "); print_name(b->normal.piece->obj->name); if (b->normal.piece->obj->parent) {
-                    printf("(");
-                    print_name(b->normal.piece->obj->parent->name);
-                    printf(")");
-                } printf("\n");
-                mtx_unlock(&l->lock);
-                break;
-                #endif
             }
 
             // COMDAT, we need to decide which of these lives but for now we don't care.
@@ -2223,7 +2241,7 @@ static bool tb_linker_mark_job(TB_Linker* l, BCache_Job* job, void* arg) {
 void tb_linker_push_named(TB_Linker* l, const char* name) {
     TB_LinkerSymbol* sym = tb_linker_find_symbol2(l, name);
     TB_LinkerSectionPiece* p = tb_linker_get_piece(l, sym);
-    if (tb_linker_mark_symbol(l, sym) && !tb_linker_is_piece_leaf(p)) {
+    if (sym && tb_linker_mark_symbol(l, sym) && !tb_linker_is_piece_leaf(p)) {
         tb_linker_enqueue_piece(l, p);
     }
 }

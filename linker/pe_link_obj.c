@@ -193,6 +193,8 @@ static void process_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj
         &parser, file_header_offset, symbol_map
     };
 
+    bool in_archive = obj->parent != NULL;
+
     uint8_t* raw_map = obj->file->raw_map;
     TB_LinkerSection* last_sec = NULL;
     CUIK_TIMED_BLOCK("parse sections") {
@@ -208,13 +210,14 @@ static void process_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj
 
                 if (sec->raw_data_size != 0) {
                     uint8_t* curr = &file->raw_map[file_header_offset + sec->raw_data_pos];
+                    dyn_array_put(obj->directives, (TB_LinkerDirective){ file_header_offset + sec->raw_data_pos, sec->raw_data_size });
 
                     #if 0
                     // Fork out a parallel task
                     BCache_Job* job = tb_linker_job_new(l, obj->file, pe_linker_parse_directives, curr, sizeof(ParseDirective));
                     *((ParseDirective*) job->extra) = (ParseDirective){ file_header_offset + sec->raw_data_pos, sec->raw_data_size };
                     tb_linker_job_read(l, job, file_header_offset + sec->raw_data_pos, sec->raw_data_size, NULL);
-                    #else
+                    // #else
                     BCache_Job* job = tb_linker_job_new(l, obj->file, defer_read_directives, curr, sizeof(ParseDirective));
                     *((ParseDirective*) job->extra) = (ParseDirective){ file_header_offset + sec->raw_data_pos, sec->raw_data_size };
 
@@ -238,6 +241,7 @@ static void process_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj
         }
     }
 
+    #if 1
     // append all symbols
     size_t sym_count = 0;
     TB_ObjectSymbol* syms = tb_linker_alloc_local(parser.symbol_count * sizeof(TB_ObjectSymbol));
@@ -272,6 +276,7 @@ static void process_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj
                 *s = (TB_LinkerSymbol){
                     .name   = sym->name,
                     .tag    = TB_LINKER_SYMBOL_NORMAL,
+                    .flags  = in_archive ? TB_LINKER_SYMBOL_ARCHIVE : 0,
                     .normal = { p, sym->value }
                     // , order + section_idx
                 };
@@ -292,6 +297,7 @@ static void process_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj
                     TB_LinkerSymbol* new_s = s;
                     if (sym->type != TB_OBJECT_SYMBOL_STATIC) {
                         new_s = tb_linker_symbol_insert(l, s, true);
+                        dyn_array_put(obj->globals, new_s);
                     }
 
                     // construct section piece now, dedup this code
@@ -313,6 +319,7 @@ static void process_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj
                     dyn_array_put(pending_indices, sym);
                 } else if (p != NULL && sym->type != TB_OBJECT_SYMBOL_STATIC && sym->type != TB_OBJECT_SYMBOL_SECTION) {
                     s = tb_linker_symbol_insert(l, s, true);
+                    dyn_array_put(obj->globals, s);
                 }
             } else if (sym->type == TB_OBJECT_SYMBOL_EXTERN || sym->type == TB_OBJECT_SYMBOL_WEAK_EXTERN) {
                 // symbols without a section number are proper externals (ones defined somewhere
@@ -328,6 +335,7 @@ static void process_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj
                 }
 
                 s = tb_linker_symbol_insert(l, s, true);
+                dyn_array_put(obj->globals, s);
             }
 
             // write into symbol mapping (including whatever aux data "padding")
@@ -434,6 +442,7 @@ static void process_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj
         }
         dyn_array_clear(weak_syms);
     }
+    #endif
 }
 
 ////////////////////////////////

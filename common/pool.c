@@ -57,7 +57,7 @@ typedef ptrdiff_t ssize_t;
 #define __debugbreak() __builtin_debugtrap()
 
 enum {
-    POOL_IO_DEPTH = 256,
+    POOL_IO_DEPTH = 512,
 };
 
 TPool_Thread_Local bool tpool_is_pool_thread = false;
@@ -437,8 +437,11 @@ static bool get_task(TPool* pool, TPool_Thread* current_thread, TPool_Task* task
 
         idx = (idx + 1) % pool->thread_count;
         TPool_Thread *thread = &pool->threads[idx];
-        if (_tpool_queue_steal(hi ? &thread->queue_hi : &thread->queue_lo, task) == GRAB_SUCCESS) {
-            return true;
+
+        FOR_N(j, 0, 5) {
+            int res = _tpool_queue_steal(hi ? &thread->queue_hi : &thread->queue_lo, task);
+            if (res == GRAB_SUCCESS) { return true; }
+            if (res == GRAB_EMPTY) { break; }
         }
     }
 
@@ -459,7 +462,9 @@ static void issue_load(TPool* pool, TPool_Thread* current_thread) {
 
     TPool_Task task;
     size_t old_finished = 0, finished_tasks = 0;
-    uint64_t overload = 64; // (POOL_IO_DEPTH * 2) / 3;
+
+    uint64_t sq_overload = 128; // (POOL_IO_DEPTH * 2) / 3;
+    uint64_t cq_overload = 128;
 
     // Fill and drain cycles
     bool retry;
@@ -471,9 +476,9 @@ static void issue_load(TPool* pool, TPool_Thread* current_thread) {
             // Try to submit 64 SQEs in a batch
             char buf[32];
             snprintf(buf, 32, "%d, %d", io_uring_sq_ready(&current_thread->io_ring), io_uring_cq_ready(&current_thread->io_ring));
-            if (io_uring_sq_ready(&current_thread->io_ring) < overload) {
+            if (io_uring_sq_ready(&current_thread->io_ring) < sq_overload) {
                 cuikperf_region_start("SQ fill", buf);
-                while (io_uring_sq_ready(&current_thread->io_ring) < overload &&
+                while (io_uring_sq_ready(&current_thread->io_ring) < sq_overload &&
                        get_task(pool, current_thread, &task, false)) {
                     task.do_work(pool, task.args);
                     finished_tasks += 1;
@@ -484,9 +489,9 @@ static void issue_load(TPool* pool, TPool_Thread* current_thread) {
 
             // Run tasks that don't add I/O until we've drained CQEs.
             snprintf(buf, 32, "%d, %d", io_uring_sq_ready(&current_thread->io_ring), io_uring_cq_ready(&current_thread->io_ring));
-            if (io_uring_cq_ready(&current_thread->io_ring) < overload) {
+            if (io_uring_cq_ready(&current_thread->io_ring) < cq_overload) {
                 cuikperf_region_start("CQ drain", buf);
-                while (io_uring_cq_ready(&current_thread->io_ring) < overload &&
+                while (io_uring_cq_ready(&current_thread->io_ring) < cq_overload &&
                        get_task(pool, current_thread, &task, true)) {
                     task.do_work(pool, task.args);
                     finished_tasks += 1;
@@ -520,10 +525,10 @@ static void issue_load(TPool* pool, TPool_Thread* current_thread) {
     if (current_thread->has_pair) {
         struct __kernel_timespec ts;
         ts.tv_sec  = 0;
-        ts.tv_nsec = 100000;
+        ts.tv_nsec = 500000;
 
         // consume and process all the I/O completion responses
-        int ret = io_uring_wait_cqes(&current_thread->io_ring, &cqe, 64, &ts, NULL);
+        int ret = io_uring_wait_cqes(&current_thread->io_ring, &cqe, 8, &ts, NULL);
         tpool_process_cqes(pool, current_thread, ret);
     }
 
