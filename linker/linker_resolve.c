@@ -1,6 +1,10 @@
 ////////////////////////////////
 // Symbol resolving
 ////////////////////////////////
+
+// HACK(NeGate): remove this later, there shouldn't be PE specific code here
+bool defer_read_directives(TB_Linker* l, BCache_Job* job, void* arg);
+
 static void tb_linker_resolve_sym(TB_Linker* l, TB_LinkerSymbol* sym);
 void tb_linker_resolve_symbol_job(TPool* pool, void** args) {
     TB_Linker* l = args[0];
@@ -11,13 +15,14 @@ void tb_linker_resolve_symbol_job(TPool* pool, void** args) {
     tb_linker_worker_init(l);
 
     // Process directives
-    /* dyn_array_for(i, obj->directives) {
-    BCache_Job* job = tb_linker_job_new(l, obj->file, defer_read_directives, curr, sizeof(ParseDirective));
-    *((ParseDirective*) job->extra) = (ParseDirective){ file_header_offset + sec->raw_data_pos, sec->raw_data_size };
+    dyn_array_for(i, obj->directives) {
+        uint8_t* curr = &obj->file->raw_map[obj->directives[i].offset];
+        BCache_Job* job = tb_linker_job_new(l, obj->file, defer_read_directives, curr, sizeof(TB_LinkerDirective));
+        *((TB_LinkerDirective*) job->extra) = obj->directives[i];
 
-    void* args[2] = { l, job };
-    tpool_add_task2(l->jobs.pool, true, bcache_job_forward, 2, args);
-    } */
+        void* args[2] = { l, job };
+        tpool_add_task2(l->jobs.pool, false, bcache_job_forward, 2, args);
+    }
 
     dyn_array_for(i, obj->globals) {
         tb_linker_resolve_sym(l, obj->globals[i]);

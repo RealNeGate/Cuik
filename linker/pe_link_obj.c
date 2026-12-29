@@ -14,7 +14,7 @@ typedef struct {
 } COFF_BigHeader;
 _Static_assert(sizeof(COFF_BigHeader) == 56, "WOAH");
 
-static bool pe_linker_parse_directives(TB_Linker* l, BCache_Job* job, void* arg);
+bool pe_linker_parse_directives(TB_Linker* l, BCache_Job* job, void* arg);
 
 static int obj_symbol_cmp(const void* a, const void* b) {
     const TB_ObjectSymbol* sym_a = (const TB_ObjectSymbol*)a;
@@ -92,27 +92,23 @@ typedef struct {
     TB_LinkerSection* last_sec;
 } SectionParser;
 
-typedef struct {
-    size_t offset;
-    size_t size;
-} ParseDirective;
-
-static bool defer_read_directives(TB_Linker* l, BCache_Job* job, void* arg) {
+bool defer_read_directives(TB_Linker* l, BCache_Job* job, void* arg) {
     BCache_File* file = job->file;
     const uint8_t* curr = arg;
-    ParseDirective* dir = (ParseDirective*) job->extra;
+    TB_LinkerDirective* dir = (TB_LinkerDirective*) job->extra;
 
     cuikperf_region_start("defer_directive", NULL);
     job->no_more_reads = true;
+    job->fn = pe_linker_parse_directives;
     if (!tb_linker_job_read_FAST(l, job, dir->offset, dir->size, NULL)) {
         cuikperf_region_end();
         return false;
     }
 
-    job->fn = pe_linker_parse_directives;
-    bool d = job->fn(l, job, job->arg);
+    void* args[2] = { l, job };
+    tpool_add_task2(l->jobs.pool, job->no_more_reads, bcache_job_forward, 2, args);
     cuikperf_region_end();
-    return d;
+    return false;
 }
 
 static TB_LinkerSectionPiece* load_section_piece(TB_Linker* l, TB_LinkerObject* obj, SectionParser* parser, COFF_SectionHeader* sec, uint32_t order) {
@@ -458,9 +454,9 @@ static bool strsuffix(const uint8_t* str, const char* suf, size_t len) {
     return len >= suflen && memcmp(&str[len - suflen], suf, suflen) == 0;
 }
 
-static bool pe_linker_parse_directives(TB_Linker* l, BCache_Job* job, void* arg) {
+bool pe_linker_parse_directives(TB_Linker* l, BCache_Job* job, void* arg) {
     COFF_SectionHeader* sec = arg;
-    ParseDirective* dir = (ParseDirective*) job->extra;
+    TB_LinkerDirective* dir = (TB_LinkerDirective*) job->extra;
 
     char buf[32];
     snprintf(buf, 32, "%zu", (dir->size + 4095) / 4096);
@@ -540,6 +536,8 @@ static bool pe_linker_parse_directives(TB_Linker* l, BCache_Job* job, void* arg)
                 curr += 1;
                 len -= 2;
             }
+
+            // printf("defaultlib: %.*s\n", (int) (end - curr), curr);
 
             char* str = tb_arena_alloc(&linker_perm_arena, len + 1);
             memcpy(str, curr, len + 1);

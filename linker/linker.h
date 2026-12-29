@@ -50,7 +50,7 @@ typedef bool BCache_Fn(TB_Linker* l, BCache_Job* job, void* arg);
 
 enum {
     BCACHE_MAX_SNOOPERS = 1024,
-    BCACHE_MAX_PROBES   = 16,
+    BCACHE_MAX_PROBES   = 32,
 };
 
 typedef struct {
@@ -303,9 +303,6 @@ static uint64_t tb_linker_section_file_pos(TB_LinkerSection* s) { return s->segm
 
 typedef enum TB_LinkerSymbolTag {
     TB_LINKER_SYMBOL_UNKNOWN = 0,
-
-    // the rest of the object hasn't been loaded... yet
-    TB_LINKER_SYMBOL_LAZY,
 
     // external linkage
     TB_LINKER_SYMBOL_COMDAT,

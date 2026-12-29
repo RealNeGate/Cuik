@@ -711,7 +711,7 @@ static bool pe_export(TB_Linker* l, const char* file_name) {
 
     tb_linker_complete_appends(l);
 
-    if (1) {
+    if (0) {
         // printf("A %zu\n", nbhm_count(&l->symbols));
         cuikperf_region_end();
         return false;
@@ -755,7 +755,7 @@ static bool pe_export(TB_Linker* l, const char* file_name) {
     tb_linker_merge_sections(l, tb_linker_find_section(l, ".CRT"), rdata);
     } */
 
-    if (!tb_linker_layout(l)) {
+    if (!tb_linker_layout(l) || 1) {
         cuikperf_region_end();
         return false;
     }

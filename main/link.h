@@ -154,7 +154,7 @@ int run_link(int argc, const char** argv) {
     // find toolchain details from Cuik
     Cuik_Linker cl = { .toolchain = is_msvc ? cuik_toolchain_msvc() : cuik_toolchain_gnu() };
     cl.toolchain.ctx = cl.toolchain.init();
-    cuiklink_apply_toolchain_libs(&cl, true);
+    cuiklink_apply_toolchain_libs(&cl, false);
 
     int status = EXIT_SUCCESS;
     {

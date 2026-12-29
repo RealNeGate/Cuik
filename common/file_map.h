@@ -132,10 +132,10 @@ static int open_file(const char* filepath, size_t* out_size) {
         return -1;
     }
 
-    int flags = fcntl(fd, F_GETFL);
+    /* int flags = fcntl(fd, F_GETFL);
     if (flags != -1) {
-        fcntl(fd, F_SETFL, flags | O_DIRECT);
-    }
+    fcntl(fd, F_SETFL, flags | O_DIRECT);
+    } */
 
     *out_size = file_stats.st_size;
     return fd;

@@ -399,8 +399,8 @@ void tpool_io_sync(TPool* pool) {
 
         int z = io_uring_sq_ready(&thread->io_ring);
         if (z > 0) {
-            char buf[16];
-            snprintf(buf, 16, "%d", z);
+            char buf[32];
+            snprintf(buf, 32, "%d, %d", z, io_uring_cq_ready(&thread->io_ring));
             cuikperf_region_start("force_uring_submit", buf);
 
             int ret = io_uring_submit_and_wait(&thread->io_ring, 1);
@@ -438,11 +438,8 @@ static bool get_task(TPool* pool, TPool_Thread* current_thread, TPool_Task* task
         idx = (idx + 1) % pool->thread_count;
         TPool_Thread *thread = &pool->threads[idx];
 
-        FOR_N(j, 0, 5) {
-            int res = _tpool_queue_steal(hi ? &thread->queue_hi : &thread->queue_lo, task);
-            if (res == GRAB_SUCCESS) { return true; }
-            if (res == GRAB_EMPTY) { break; }
-        }
+        int res = _tpool_queue_steal(hi ? &thread->queue_hi : &thread->queue_lo, task);
+        if (res == GRAB_SUCCESS) { return true; }
     }
 
     return false;
@@ -491,10 +488,16 @@ static void issue_load(TPool* pool, TPool_Thread* current_thread) {
             snprintf(buf, 32, "%d, %d", io_uring_sq_ready(&current_thread->io_ring), io_uring_cq_ready(&current_thread->io_ring));
             if (io_uring_cq_ready(&current_thread->io_ring) < cq_overload) {
                 cuikperf_region_start("CQ drain", buf);
+
                 while (io_uring_cq_ready(&current_thread->io_ring) < cq_overload &&
                        get_task(pool, current_thread, &task, true)) {
                     task.do_work(pool, task.args);
                     finished_tasks += 1;
+
+                    if (io_uring_sq_ready(&current_thread->io_ring) == 0 &&
+                        io_uring_sq_ready(&current_thread->io_ring) < sq_overload) {
+                        retry = true;
+                    }
                 }
                 cuikperf_region_end();
             }
@@ -511,7 +514,7 @@ static void issue_load(TPool* pool, TPool_Thread* current_thread) {
                 finished_tasks += 1;
             }
         }
-    } while (old_finished != finished_tasks);
+    } while (old_finished != finished_tasks || retry);
 
     if (finished_tasks > 0) {
         tasks_left = atomic_fetch_sub(&pool->tasks_left, finished_tasks) - finished_tasks;
@@ -525,7 +528,7 @@ static void issue_load(TPool* pool, TPool_Thread* current_thread) {
     if (current_thread->has_pair) {
         struct __kernel_timespec ts;
         ts.tv_sec  = 0;
-        ts.tv_nsec = 500000;
+        ts.tv_nsec = 100000;
 
         // consume and process all the I/O completion responses
         int ret = io_uring_wait_cqes(&current_thread->io_ring, &cqe, 8, &ts, NULL);
