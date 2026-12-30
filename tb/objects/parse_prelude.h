@@ -31,6 +31,7 @@ static int find_char(TB_Slice name, char ch) {
 }
 
 static int ideally_fast_strlen(const char* name) {
+    #if 0
     // 8 byte chunks
     uint64_t* name_u64 = (uint64_t*) name;
     uint64_t char_mask = (~(uint64_t)0) / 255 * (uint64_t)(0);
@@ -44,6 +45,8 @@ static int ideally_fast_strlen(const char* name) {
             return len;
         }
     }
+    #endif
+    return strlen(name);
 }
 
 static long long parse_decimal_int(size_t n, const char* str) {

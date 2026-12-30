@@ -34,9 +34,11 @@ enum {
     // should at least be 60 (archive member header) + 20 (COFF header), rounded
     // to the next pow2.
     PREFETCH_BLOCK_SIZE = 4096 - 60,
-    FILE_BLOCK_SIZE     = 4*1024,
+    FILE_BLOCK_SIZE     = 64*1024,
 
-    LINKER_MAX_READAHEAD = 128 * 1024,
+    LINKER_MAX_READAHEAD = 256 * 1024,
+
+    BCACHE_STREAM_JOBS = 4,
 };
 
 typedef void TB_LinkerAppendFn(TPool* pool, void** args);
@@ -49,7 +51,7 @@ typedef struct BCache_Job BCache_Job;
 typedef bool BCache_Fn(TB_Linker* l, BCache_Job* job, void* arg);
 
 enum {
-    BCACHE_MAX_SNOOPERS = 1024,
+    BCACHE_MAX_SNOOPERS = 4096,
     BCACHE_MAX_PROBES   = 32,
 };
 
@@ -62,6 +64,7 @@ typedef struct {
     int fd;
     size_t size;
     size_t row_count;
+    size_t true_limit;
     size_t block_count;
     // Virtual address range for the file, we're managing our own
     // cache.
@@ -80,19 +83,22 @@ struct BCache_Job {
 
     // Wait state
     struct BCache_Wait {
-        // Defines the commit word we're snooping
-        uint32_t snoop_row;
-        // Represents what we need the block word to look like
-        // for us to wake this task up again.
-        uint64_t row_target;
+        // Read range
+        uint32_t base, limit;
+        // Next block to read
+        _Atomic uint32_t tail;
+        // Whichever sequential range we've
+        // guarantee'd to read, since the block
+        // reads can come in out of order.
+        _Atomic uint32_t head;
+        // When to wake up the job to actually do work
+        _Atomic uint32_t watchpoint;
 
-        // When doing reads, we only snoop one megablock (64 blocks)
-        // at a time and so we have a system to automatically begin looking
-        // for the next set of blocks when those come back.
-        uint32_t head;
-        uint32_t tail;
+        // How many requests we have in the pipe
+        _Atomic uint32_t pipe_avail;
 
-        _Atomic Futex lock;
+        // If we're running the job and get a notification, we'll just queue it up
+        _Atomic int notifs;
     } wait;
 
     // Run state
@@ -104,24 +110,14 @@ struct BCache_Job {
 };
 
 typedef struct {
-    // Window of available space
-    size_t head, tail, limit;
-
-    // Readahead system
-    BCache_File* file;
-    size_t la_index; // When  to do the next readahead
-    size_t ra_index; // Where to do the next readahead
-    size_t ra_dist;
-} BCache_ArrayReader;
-
-void bcache_array_reader_init(BCache_ArrayReader* reader, BCache_File* file, size_t offset, size_t size);
-void bcache_array_reader_seek(TB_Linker* l, BCache_ArrayReader* reader, BCache_Job* job, size_t pos);
-bool bcache_array_reader_consume(TB_Linker* l, BCache_ArrayReader* reader, BCache_Job* job, size_t size, bool force);
+    uint32_t block;
+    BCache_Job* job;
+} BCache_Entry;
 
 // block cache, we're not depending on the OS for file caching so
 // we need an approach to avoiding duplicate block reads.
 typedef struct {
-    _Atomic(BCache_Job*) entries[BCACHE_MAX_SNOOPERS];
+    _Atomic(BCache_Entry) entries[BCACHE_MAX_SNOOPERS];
 } BCache;
 
 typedef struct {
@@ -157,9 +153,6 @@ struct TB_LinkerObject {
 
         DynArray(TB_LinkerSymbol*) globals;
         DynArray(TB_LinkerDirective) directives;
-
-        // Symbol stream
-        // BCache_ArrayReader reader;
     };
 
     #ifdef CONFIG_HAS_TB
@@ -175,11 +168,13 @@ struct TB_LinkerArchive {
     TB_LinkerObject header;
 
     size_t member_pos;
+    size_t member_count;
     size_t prefetch_pos;
-    BCache_ArrayReader reader;
 
     size_t longnames_base;
     size_t longnames_size;
+
+    DynArray(TB_LinkerObject*) objects;
 
     uint64_t hashes;
     uint64_t total_time;
@@ -571,10 +566,15 @@ bool tb_linker_job_read_FAST(TB_Linker* l, BCache_Job* job, size_t offset, size_
 void tb_linker_job_prefetch(TB_Linker* l, BCache_File* file, size_t offset, size_t size);
 
 void tb_linker_issue_prefetch(TB_Linker* l, TB_LinkerObject* obj);
+bool tb_linker_input_fn(TB_Linker* l, BCache_Job* job, void* arg);
 
 void  tb_linker_worker_init(TB_Linker* l);
 void* tb_linker_moar_mem(size_t size);
 void  tb_linker_free_mem(void* ptr, size_t size);
+
+bool tb_linker_job_is_cached(TB_Linker* l, BCache_File* file, size_t offset, size_t size);
+
+void bcache_start_stream(TB_Linker* l, BCache_Job* job, BCache_File* file, size_t base, size_t limit, size_t watchpoint);
 
 char* tb_linker_local_push(void);
 void  tb_linker_local_pop(char* savepoint);

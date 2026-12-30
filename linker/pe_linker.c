@@ -617,6 +617,7 @@ static DynArray(PE_BaseReloc) find_base_relocs(TB_Linker* l) {
         dyn_array_for(j, section->pieces) {
             TB_LinkerSectionPiece* p = section->pieces[j];
             TB_ASSERT(p->flags & TB_LINKER_PIECE_LIVE);
+            if (p->reloc_count == 0) { continue; }
 
             #ifdef CONFIG_HAS_TB
             RelocParser parse_reloc = p->obj && p->obj->module ? tb__linker_module_parse_reloc : pe_parse_reloc;
@@ -755,7 +756,7 @@ static bool pe_export(TB_Linker* l, const char* file_name) {
     tb_linker_merge_sections(l, tb_linker_find_section(l, ".CRT"), rdata);
     } */
 
-    if (!tb_linker_layout(l) || 1) {
+    if (!tb_linker_layout(l)) {
         cuikperf_region_end();
         return false;
     }

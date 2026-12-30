@@ -5,19 +5,8 @@
 // ordinal (which is optional but helpful i think?)
 static void process_imp_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj);
 static bool step_imp_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj, TB_Slice prefetch) {
-    BCache_File* file = obj->file;
-    switch (job->state) {
-        case 0:
-        if (obj->size < prefetch.length) {
-            // Chances are that the prefetch already contains this data
-            JOB_READ(1, obj->offset, obj->size, NULL);
-        }
-
-        case 1:
-        process_imp_file(l, job, obj);
-        return true;
-    }
-    tb_todo();
+    process_imp_file(l, job, obj);
+    return true;
 }
 
 static void process_imp_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj) {

@@ -78,7 +78,7 @@ typedef enum TB_FeatureSet_Generic {
 typedef enum TB_Linkage {
     TB_LINKAGE_PUBLIC,
     TB_LINKAGE_PRIVATE
-} TB_Linkage;
+    } TB_Linkage;
 
 typedef enum {
     TB_COMDAT_NONE,

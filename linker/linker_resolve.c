@@ -4,12 +4,13 @@
 
 // HACK(NeGate): remove this later, there shouldn't be PE specific code here
 bool defer_read_directives(TB_Linker* l, BCache_Job* job, void* arg);
+bool pe_linker_parse_directives(TB_Linker* l, BCache_Job* job, void* arg);
 
 static void tb_linker_resolve_sym(TB_Linker* l, TB_LinkerSymbol* sym);
 void tb_linker_resolve_symbol_job(TPool* pool, void** args) {
     TB_Linker* l = args[0];
     TB_LinkerObject* obj = args[1];
-    printf("SEEN %.*s (%d)\n", (int) obj->name.length, obj->name.data, obj->parent != NULL);
+    // printf("SEEN %.*s (%d)\n", (int) obj->name.length, obj->name.data, obj->parent != NULL);
 
     cuikperf_region_start("file scan", NULL);
     tb_linker_worker_init(l);
@@ -17,11 +18,11 @@ void tb_linker_resolve_symbol_job(TPool* pool, void** args) {
     // Process directives
     dyn_array_for(i, obj->directives) {
         uint8_t* curr = &obj->file->raw_map[obj->directives[i].offset];
-        BCache_Job* job = tb_linker_job_new(l, obj->file, defer_read_directives, curr, sizeof(TB_LinkerDirective));
+        BCache_Job* job = tb_linker_job_new(l, obj->file, pe_linker_parse_directives, curr, sizeof(TB_LinkerDirective));
         *((TB_LinkerDirective*) job->extra) = obj->directives[i];
 
         void* args[2] = { l, job };
-        tpool_add_task2(l->jobs.pool, false, bcache_job_forward, 2, args);
+        tpool_add_task2(l->jobs.pool, true, bcache_job_forward, 2, args);
     }
 
     dyn_array_for(i, obj->globals) {
@@ -45,8 +46,25 @@ static void tb_linker_resolve_sym(TB_Linker* l, TB_LinkerSymbol* sym) {
     }
 }
 
+void tb_linker_resolve_named(TB_Linker* l, const char* name) {
+    TB_LinkerSymbol* sym = tb_linker_find_symbol2(l, name);
+    if (sym) {
+        tb_linker_resolve_sym(l, sym);
+    }
+}
+
 void tb_linker_resolve_syms(TB_Linker* l) {
-    cuikperf_region_start("root scan", NULL);
+    cuikperf_region_start("resolve", NULL);
+
+    // reset lifetimes
+    NBHS_FOR(e, &l->objects) {
+        TB_LinkerObject* obj = e.k;
+        obj->live = false;
+    }
+
+    cuikperf_region_start("root", NULL);
+    tb_linker_resolve_named(l, l->entrypoint);
+
     // Start by resolving all direct object files (and later /wholearchive)
     NBHS_FOR(e, &l->objects) {
         TB_LinkerObject* obj = e.k;
@@ -68,5 +86,6 @@ void tb_linker_resolve_syms(TB_Linker* l) {
     #else
     abort();
     #endif
+    cuikperf_region_end();
 }
 

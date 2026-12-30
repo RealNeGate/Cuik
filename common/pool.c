@@ -352,6 +352,12 @@ bool tpool_process_cqes(TPool* pool, TPool_Thread* thread, int wait_res) {
     #endif
 }
 
+bool tpool_is_in_io(TPool *pool) {
+    assert(tpool_is_pool_thread);
+    TPool_Thread *current_thread = &pool->threads[tpool_current_thread_idx];
+    return current_thread->inside_io > 1;
+}
+
 static size_t estimate_io_load(TPool_Thread* current_thread) {
     #ifdef CUIK_USE_URING
     return current_thread->io_stat_tail - current_thread->io_stat_head;
@@ -460,8 +466,10 @@ static void issue_load(TPool* pool, TPool_Thread* current_thread) {
     TPool_Task task;
     size_t old_finished = 0, finished_tasks = 0;
 
-    uint64_t sq_overload = 128; // (POOL_IO_DEPTH * 2) / 3;
-    uint64_t cq_overload = 128;
+    enum { BASE_OVERLOAD = 32 };
+
+    uint64_t sq_overload = BASE_OVERLOAD; // (POOL_IO_DEPTH * 2) / 3;
+    uint64_t cq_overload = BASE_OVERLOAD;
 
     // Fill and drain cycles
     bool retry;
@@ -481,8 +489,9 @@ static void issue_load(TPool* pool, TPool_Thread* current_thread) {
                     finished_tasks += 1;
                 }
                 cuikperf_region_end();
-                try_submit_io(pool, current_thread, true);
             }
+
+            try_submit_io(pool, current_thread, true);
 
             // Run tasks that don't add I/O until we've drained CQEs.
             snprintf(buf, 32, "%d, %d", io_uring_sq_ready(&current_thread->io_ring), io_uring_cq_ready(&current_thread->io_ring));
@@ -503,6 +512,9 @@ static void issue_load(TPool* pool, TPool_Thread* current_thread) {
             }
 
             tpool_process_cqes(pool, current_thread, 0);
+
+            int sqes = io_uring_sq_ready(&current_thread->io_ring);
+            cq_overload = sqes < BASE_OVERLOAD ? sqes : BASE_OVERLOAD;
         } else {
             while (!current_thread->has_pair && get_task(pool, current_thread, &task, false)) {
                 task.do_work(pool, task.args);
@@ -531,7 +543,7 @@ static void issue_load(TPool* pool, TPool_Thread* current_thread) {
         ts.tv_nsec = 100000;
 
         // consume and process all the I/O completion responses
-        int ret = io_uring_wait_cqes(&current_thread->io_ring, &cqe, 8, &ts, NULL);
+        int ret = io_uring_wait_cqes(&current_thread->io_ring, &cqe, 1, &ts, NULL);
         tpool_process_cqes(pool, current_thread, ret);
     }
 
@@ -655,6 +667,10 @@ void tpool_io_read(TPool* pool, int fd, size_t offset, size_t size, void* data, 
             thread->entries[free_i] = (TPool_ReadReq){ fd, offset, size, data, fn, { arg0, arg1, arg2 } };
             atomic_thread_fence(memory_order_release);
 
+            // int r = madvise(data, size, MADV_POPULATE_READ);
+            // assert(r == 0);
+
+            // io_uring_prep_madvise(sqe, data, size, MADV_POPULATE_READ);
             io_uring_prep_read(sqe, fd, data, size, offset);
             io_uring_sqe_set_data(sqe, &thread->entries[free_i]);
             thread->io_stat_tail++;

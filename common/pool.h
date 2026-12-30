@@ -61,6 +61,7 @@ bool tpool_is_high_io_load(TPool* pool);
 
 // Called within an I/O task to forward tasks to the worker threads
 void tpool_io_forward(TPool *pool, bool hi_prio, tpool_task_proc* fn, int arg_count, void** args);
+bool tpool_is_in_io(TPool *pool);
 
 void tpool_wait_for_jobs(TPool *pool, Futex* done, Futex* count);
 void tpool_wait_for_jobs2(TPool *pool, Futex* done, int64_t count);

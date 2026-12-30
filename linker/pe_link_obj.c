@@ -27,60 +27,39 @@ static void process_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj
 static bool step_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj, TB_Slice prefetch) {
     BCache_File* file = obj->file;
     size_t file_header_offset = obj->offset;
-    bool no_more_reads = job->no_more_reads;
 
-    if (job->state == 0) {
-        // Object file:
-        //   Load symbol table and string table (which takes up the remainder of the
-        //   file after the symbols).
-        size_t header_size;
-        if (obj->is_big) {
-            assert(prefetch.length >= sizeof(COFF_BigHeader));
+    // printf("LOAD %.*s (%.3f MiB)\n", (int) obj->name.length, obj->name.data, obj->size / (1024.0 * 1024.0));
 
-            COFF_BigHeader header;
-            memcpy(&header, prefetch.data, sizeof(header));
-            header_size = sizeof(header);
+    // Object file:
+    //   Load symbol table and string table (which takes up the remainder of the
+    //   file after the symbols).
+    size_t header_size;
+    if (obj->is_big) {
+        assert(prefetch.length >= sizeof(COFF_BigHeader));
 
-            obj->symbol_count     = header.symbol_count;
-            obj->symbol_table_pos = header.symbol_table;
-            obj->section_count    = header.section_count;
-        } else {
-            assert(prefetch.length >= sizeof(COFF_FileHeader));
+        COFF_BigHeader header;
+        memcpy(&header, prefetch.data, sizeof(header));
+        header_size = sizeof(header);
 
-            COFF_FileHeader header;
-            memcpy(&header, prefetch.data, sizeof(header));
-            header_size = sizeof(header);
+        obj->symbol_count     = header.symbol_count;
+        obj->symbol_table_pos = header.symbol_table;
+        obj->section_count    = header.section_count;
+    } else {
+        assert(prefetch.length >= sizeof(COFF_FileHeader));
 
-            obj->symbol_count     = header.symbol_count;
-            obj->symbol_table_pos = header.symbol_table;
-            obj->section_count    = header.section_count;
-        }
-        obj->sections = &file->raw_map[file_header_offset + header_size];
-        obj->symbol_table = &file->raw_map[file_header_offset + obj->symbol_table_pos];
+        COFF_FileHeader header;
+        memcpy(&header, prefetch.data, sizeof(header));
+        header_size = sizeof(header);
 
-        size_t size_of_section_headers = obj->section_count * sizeof(COFF_SectionHeader);
-        assert(header_size + size_of_section_headers <= obj->size);
-        if (obj->size < 16384) {
-            job->no_more_reads = true;
-            JOB_READ(2, file_header_offset, obj->size, NULL);
-        } else {
-            JOB_READ(1, file_header_offset + header_size, size_of_section_headers, NULL);
-        }
+        obj->symbol_count     = header.symbol_count;
+        obj->symbol_table_pos = header.symbol_table;
+        obj->section_count    = header.section_count;
     }
+    obj->sections = &file->raw_map[file_header_offset + header_size];
+    obj->symbol_table = &file->raw_map[file_header_offset + obj->symbol_table_pos];
 
-    if (job->state == 1) {
-        size_t symstr_table_size = obj->size - obj->symbol_table_pos;
-        job->no_more_reads = true;
-        JOB_READ(2, file_header_offset + obj->symbol_table_pos, symstr_table_size, NULL);
-    }
-
-    if (no_more_reads != job->no_more_reads) {
-        void* args[2] = { l, job };
-        tpool_add_task2(l->jobs.pool, job->no_more_reads, bcache_job_forward, 2, args);
-        return false;
-    }
-
-    assert(job->state == 2);
+    size_t size_of_section_headers = obj->section_count * sizeof(COFF_SectionHeader);
+    assert(header_size + size_of_section_headers <= obj->size);
     process_obj_file(l, job, obj);
     return true;
 }
@@ -122,7 +101,7 @@ static TB_LinkerSectionPiece* load_section_piece(TB_Linker* l, TB_LinkerObject* 
     }
 
     if (sec_flags & (IMAGE_SCN_LNK_REMOVE | IMAGE_SCN_MEM_DISCARDABLE)) {
-        ls->generic_flags |= TB_LINKER_SECTION_DISCARD;
+        return NULL;
     }
 
     size_t sec_vsize = sec->raw_data_size;
@@ -234,6 +213,10 @@ static void process_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj
             // remove all the alignment flags, they don't appear in linker sections
             uint32_t flags = sec_flags & ~0x00F00000;
             sec2piece[i] = load_section_piece(l, obj, &sec_parser, sec, i);
+            if (obj->time == 41222) {
+                TB_Slice s_name = tb_coff_section_name(sec_parser.parser, sec);
+                printf("A %zu %.*s %p\n", i, (int) s_name.length, s_name.data, sec2piece[i]);
+            }
         }
     }
 
@@ -261,6 +244,10 @@ static void process_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj
 
             histo[sym->type]++;
 
+            if (sym->value == 0 && sym->type == TB_OBJECT_SYMBOL_SECTION) {
+                __builtin_debugtrap();
+            }
+
             TB_LinkerSymbol* s = NULL;
             if (sym->section_num > 0) {
                 assert(sym->section_num <= parser.section_count);
@@ -278,8 +265,9 @@ static void process_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj
                 };
 
                 #if 0
-                static const char sss[] = "__NULL_IMPORT_DESCRIPTOR";
+                static const char sss[] = "??__EvtMissing@@YAXXZ";
                 if (sym->name.length == sizeof(sss)-1 && memcmp(sym->name.data, sss, sizeof(sss)-1) == 0) {
+                    __builtin_debugtrap();
                 }
                 #endif
 
@@ -313,7 +301,7 @@ static void process_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj
 
                     assert(sym->ordinal == i);
                     dyn_array_put(pending_indices, sym);
-                } else if (p != NULL && sym->type != TB_OBJECT_SYMBOL_STATIC && sym->type != TB_OBJECT_SYMBOL_SECTION) {
+                } else if (p != NULL && sym->type != TB_OBJECT_SYMBOL_STATIC) {
                     s = tb_linker_symbol_insert(l, s, true);
                     dyn_array_put(obj->globals, s);
                 }
@@ -382,15 +370,20 @@ static void process_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj
                     COFF_SectionHeader* sec = &sections[section_idx];
                     TB_LinkerSectionPiece* p = load_section_piece(l, obj, &sec_parser, sec, section_idx);
 
-                    tb_linker_associate(l, leader, p);
-                    sec2piece[section_idx] = p;
+                    if (p != NULL) {
+                        tb_linker_associate(l, leader, p);
+                        sec2piece[section_idx] = p;
 
-                    // we won, so this associated symbol will be defined
-                    *s = (TB_LinkerSymbol){
-                        .name   = sym->name,
-                        .tag    = TB_LINKER_SYMBOL_NORMAL,
-                        .normal = { p, sym->value }
-                    };
+                        // we won, so this associated symbol will be defined
+                        *s = (TB_LinkerSymbol){
+                            .name   = sym->name,
+                            .tag    = TB_LINKER_SYMBOL_NORMAL,
+                            .normal = { p, sym->value }
+                        };
+                    } else {
+                        tb_linker_free_mem(s, sizeof(TB_LinkerSymbol));
+                        s = NULL;
+                    }
                 } else {
                     sec2piece[section_idx] = NULL;
 

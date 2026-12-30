@@ -60,4 +60,4 @@ TB_API void tb_linker_append_object(TB_Linker* l, const char* file_name);
 // Adds static library to output
 //   this can include imports (wrappers for DLL symbols) along with
 //   normal sections.
-TB_API void tb_linker_append_library(TB_Linker* l, const char* file_name);
+TB_API bool tb_linker_append_library(TB_Linker* l, const char* file_name);
