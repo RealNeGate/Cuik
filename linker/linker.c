@@ -996,7 +996,7 @@ void tb_linker_barrier(TB_Linker* l) {
 #include "linker_resolve.c"
 
 void tb_linker_complete_appends(TB_Linker* l) {
-    cuikperf_region_start("complete", NULL);
+    cuikperf_region_start("parse inputs", NULL);
     bool repeat;
     do {
         // Process input files
@@ -1542,7 +1542,14 @@ static int compare_linker_pieces(const void* a, const void* b) {
     const TB_LinkerSectionPiece* sec_a = *(const TB_LinkerSectionPiece**) a;
     const TB_LinkerSectionPiece* sec_b = *(const TB_LinkerSectionPiece**) b;
 
-    if (sec_a->obj->time != sec_b->obj->time) {
+    if (sec_a->obj != sec_b->obj) {
+        bool is_a = sec_a->obj;
+        bool is_b = sec_b->obj;
+        if (is_a != is_b) {
+            return is_a < is_b ? -1 : 1;
+        }
+
+        assert(sec_a->obj->time != sec_b->obj->time);
         return sec_a->obj->time < sec_b->obj->time ? -1 : 1;
     }
 
@@ -1553,9 +1560,33 @@ static int compare_linker_pieces(const void* a, const void* b) {
     return 0;
 }
 
+enum {
+    PARTIAL_SORT_JOB_SIZE = 2*16384,
+};
+
+static void merge_join_sort_job(TPool* pool, void** args);
+static void partial_sort_job(TPool* pool, void** args) {
+    TB_Linker* l = args[0];
+    TB_LinkerSection* s = args[1];
+    tb_linker_worker_init(l);
+
+    cuikperf_region_start("p_sort", NULL);
+    size_t base  = (size_t) args[2];
+    size_t limit = smin(base + PARTIAL_SORT_JOB_SIZE, dyn_array_length(s->pieces));
+    qsort(&s->pieces[base], limit - base, sizeof(TB_LinkerSectionPiece*), compare_linker_pieces);
+
+    if (--s->sort_job_counter == 0) {
+        void* args[3] = { l, s };
+        tpool_add_task2(l->jobs.pool, true, merge_join_sort_job, 3, args);
+    }
+    cuikperf_region_end();
+}
+
 static void tb_linker_sort_section(TPool* pool, void** args) {
     TB_Linker* l = args[0];
     TB_LinkerSection* s = args[1];
+    tb_linker_worker_init(l);
+
     cuikperf_region_start2("sort", s->name.length, (const char*) s->name.data);
 
     size_t piece_count = s->piece_count;
@@ -1580,23 +1611,75 @@ static void tb_linker_sort_section(TPool* pool, void** args) {
     if (dyn_array_length(array_form) == 0) {
         dyn_array_destroy(array_form);
         s->generic_flags |= TB_LINKER_SECTION_DISCARD;
-        printf("DISCARD %.*s\n", (int) s->name.length, s->name.data);
-        goto done;
+        cuikperf_region_end();
+        tb_linker_job_done(l);
+        return;
     }
 
-    // sort
-    CUIK_TIMED_BLOCK("sort section") {
-        qsort(array_form, dyn_array_length(array_form), sizeof(TB_LinkerSectionPiece*), compare_linker_pieces);
+    size_t item_count = dyn_array_length(array_form);
+    size_t job_count  = (item_count + PARTIAL_SORT_JOB_SIZE - 1) / PARTIAL_SORT_JOB_SIZE;
+    assert(item_count < UINT32_MAX);
+
+    s->sort_job_counter = job_count;
+    s->pieces = array_form;
+
+    // spawn partial sort jobs
+    FOR_N(i, 0, job_count) {
+        void* args[3] = { l, s, (void*) (i*PARTIAL_SORT_JOB_SIZE) };
+        tpool_add_task2(l->jobs.pool, true, partial_sort_job, 3, args);
+    }
+    cuikperf_region_end();
+}
+
+static void merge_join_sort_job(TPool* pool, void** args) {
+    TB_Linker* l = args[0];
+    TB_LinkerSection* s = args[1];
+    tb_linker_worker_init(l);
+
+    cuikperf_region_start("j_sort", NULL);
+
+    // join all the arrays back into one
+    DynArray(TB_LinkerSectionPiece*) original = s->pieces;
+    DynArray(TB_LinkerSectionPiece*) array_form = s->pieces;
+
+    size_t item_count = dyn_array_length(original);
+    size_t job_count  = (item_count + PARTIAL_SORT_JOB_SIZE - 1) / PARTIAL_SORT_JOB_SIZE;
+    if (job_count > 1) {
+        region_start("join", job_count);
+        array_form = dyn_array_create(TB_LinkerSectionPiece*, item_count);
+
+        size_t* head = tb_linker_moar_mem(job_count * sizeof(size_t));
+        size_t* tail = tb_linker_moar_mem(job_count * sizeof(size_t));
+        FOR_N(i, 0, job_count) { head[i] = i * PARTIAL_SORT_JOB_SIZE; }
+        FOR_N(i, 0, job_count) { tail[i] = smin(head[i] + PARTIAL_SORT_JOB_SIZE, item_count); }
+
+        for (;;) {
+            TB_LinkerSectionPiece* p = NULL;
+            size_t least = 0;
+            FOR_N(i, 0, job_count) {
+                if (head[i] < tail[i]) {
+                    if (p == NULL || compare_linker_pieces(&original[head[i]], &p) < 0) {
+                        p = original[head[i]];
+                        least = i;
+                    }
+                }
+            }
+
+            if (p == NULL) { break; }
+            // printf("PUSH %zu %u\n", p->obj->time, p->order);
+            dyn_array_put(array_form, p);
+            head[least]++;
+        }
+        cuikperf_region_end();
+        dyn_array_destroy(original);
     }
 
     // convert back into linked list
     CUIK_TIMED_BLOCK("convert into list") {
         // bool log = s->name.length > 3 && s->name.data[1] == 'C' && s->name.data[2] == 'R';
         // if (log) printf("\nSECTION %.*s\n", (int) s->name.length, s->name.data);
-        printf("SECTION %.*s\n", (int) s->name.length, s->name.data);
 
         size_t offset = 0;
-        TB_LinkerSectionPiece* prev = NULL;
         dyn_array_for(j, array_form) {
             size_t mask = (1u << array_form[j]->align_log2) - 1;
             size_t next = (offset + mask) & ~mask;
@@ -1609,7 +1692,6 @@ static void tb_linker_sort_section(TPool* pool, void** args) {
 
             array_form[j]->offset = offset;
             offset += array_form[j]->size;
-            prev = array_form[j];
         }
 
         s->size = offset;
@@ -1620,7 +1702,6 @@ static void tb_linker_sort_section(TPool* pool, void** args) {
         // log_debug("Section %.*s: %zu pieces with %zu bytes", (int) s->name.length, s->name.data, piece_count, offset);
     }
 
-    done:
     cuikperf_region_end();
     tb_linker_job_done(l);
 }
@@ -1698,7 +1779,7 @@ bool tb_linker_layout(TB_Linker* l) {
         }
     }
 
-    cuikperf_region_start("sort sections", NULL);
+    region_start("sort sections", dyn_array_length(sections));
     qsort(sections, dyn_array_length(sections), sizeof(TB_LinkerSection*), compare_linker_sections);
     l->sections_arr = sections;
     cuikperf_region_end();
@@ -1800,7 +1881,7 @@ static bool tb_linker_is_piece_leaf(TB_LinkerSectionPiece* p) {
 }
 
 bool tb_linker_mark_piece(TB_Linker* l, TB_LinkerSectionPiece* p) {
-    if (p->size == 0 || (p->parent->generic_flags & TB_LINKER_SECTION_DISCARD)) {
+    if (p->size == 0) {
         return false;
     }
 
@@ -1815,21 +1896,11 @@ TB_LinkerSectionPiece* tb_linker_mark_symbol(TB_Linker* l, TB_LinkerSymbol* sym)
         TB_LinkerSymbol* alt = tb_linker_root_symbol(l, atomic_load_explicit(&sym->weak_alt, memory_order_relaxed));
         if (alt && alt->tag != TB_LINKER_SYMBOL_UNKNOWN) {
             // we could make this the leader to path compress
-            return tb_linker_mark_symbol(l, alt);
+            sym = alt;
+        } else {
+            namehs_intern(&l->unresolved_symbols, &sym->name);
+            return NULL;
         }
-
-        if (sym->name.length >= sizeof(IMP_PREFIX)-1 && memcmp(sym->name.data, IMP_PREFIX, sizeof(IMP_PREFIX)-1) == 0) {
-            TB_Slice sub = sym->name;
-            sub.data   += sizeof(IMP_PREFIX)-1;
-            sub.length += sizeof(IMP_PREFIX)-1;
-            TB_LinkerSymbol* alt = tb_linker_find_symbol(l, sub);
-            if (alt != NULL) {
-                return tb_linker_mark_symbol(l, alt);
-            }
-        }
-
-        namehs_intern(&l->unresolved_symbols, &sym->name);
-        return NULL;
     }
 
     switch (sym->tag) {
@@ -1910,26 +1981,23 @@ static void tb_linker_enqueue_piece(TB_Linker* l, TB_LinkerSectionPiece* p) {
 static void visit_piece(TB_Linker* l, TB_LinkerSectionPiece* p, int depth);
 static void mark_piece(TB_Linker* l, TB_LinkerSectionPiece* p, int depth) {
     if (p != NULL && tb_linker_mark_piece(l, p) && !tb_linker_is_piece_leaf(p)) {
-        visit_piece(l, p, depth);
+        if (depth >= 4) {
+            tb_linker_enqueue_piece(l, p);
+        } else {
+            visit_piece(l, p, depth);
+        }
     }
 }
 
 static void visit_piece(TB_Linker* l, TB_LinkerSectionPiece* p, int depth) {
-    if (depth > 4) {
-        tb_linker_enqueue_piece(l, p);
-        return;
-    }
-
-    cuikperf_region_start("visit", NULL);
+    region_start("visit", p->reloc_count);
     #ifdef CONFIG_HAS_TB
     RelocTarget find_reloc_target = p->obj && p->obj->module ? tb__linker_module_find_reloc_target : l->vtbl.find_reloc_target;
     #else
     RelocTarget find_reloc_target = l->vtbl.find_reloc_target;
     #endif
 
-    if (!p->obj->live) {
-        atomic_store_explicit(&p->obj->live, true, memory_order_relaxed);
-    }
+    assert(p->obj->live);
 
     // mark module content
     if (p->obj->module && !p->obj->module->visited) {
@@ -1973,13 +2041,10 @@ static void visit_piece(TB_Linker* l, TB_LinkerSectionPiece* p, int depth) {
             mark_piece(l, sym_piece, depth + 1);
         }
     }
-    cuikperf_region_end();
 
-    cuikperf_region_start("assoc", NULL);
     dyn_array_for(i, p->assoc) {
         mark_piece(l, p->assoc[i], depth + 1);
     }
-    cuikperf_region_end();
     cuikperf_region_end();
 }
 
@@ -1995,7 +2060,7 @@ void tb_linker_push_named(TB_Linker* l, const char* name) {
     TB_LinkerSymbol* sym = tb_linker_find_symbol2(l, name);
     if (sym != NULL) {
         TB_LinkerSectionPiece* p = tb_linker_mark_symbol(l, sym);
-        if (p != NULL && tb_linker_mark_piece(l, p) && !tb_linker_is_piece_leaf(p)) {
+        if (p != NULL && tb_linker_mark_piece(l, p) && !tb_linker_is_piece_leaf(p) && p->obj->live) {
             tb_linker_enqueue_piece(l, p);
         }
     }
@@ -2010,7 +2075,7 @@ void tb_linker_mark_section(TPool* pool, void** args) {
 
     TB_LinkerSectionPiece* p = atomic_load_explicit(&s->list, memory_order_relaxed);
     for (; p != NULL; p = atomic_load_explicit(&p->next, memory_order_relaxed)) {
-        if ((p->flags & TB_LINKER_PIECE_COMDAT) == 0) {
+        if ((p->flags & TB_LINKER_PIECE_COMDAT) == 0 && p->obj->live) {
             if (tb_linker_mark_piece(l, p) && !tb_linker_is_piece_leaf(p)) {
                 tb_linker_enqueue_piece(l, p);
             }
@@ -2059,7 +2124,7 @@ void tb_linker_mark_live(TB_Linker* l) {
 ////////////////////////////////
 enum {
     EXPORT_BROADCAST_BATCH = 128,
-    EXPORT_CHUNK_SIZE = 64*1024,
+    EXPORT_CHUNK_SIZE = 128*1024,
 };
 
 // just run whatever reloc function from the spec
@@ -2208,7 +2273,6 @@ static bool tb_linker_export_job(TB_Linker* l, BCache_Job* job, void* arg) {
     TB_LinkerSection* section = ctx->section;
 
     cuikperf_region_start("export", NULL);
-    cuikperf_region_start("chunk", NULL);
 
     for (; ctx->i < ctx->limit; ctx->i += 1) {
         size_t i = ctx->i;
@@ -2266,7 +2330,6 @@ static bool tb_linker_export_job(TB_Linker* l, BCache_Job* job, void* arg) {
         ctx->head = ctx->tail = 0;
         ctx->reloc_i = 0;
     }
-    cuikperf_region_end();
     cuikperf_region_end();
     return true;
 }

@@ -213,10 +213,6 @@ static void process_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj
             // remove all the alignment flags, they don't appear in linker sections
             uint32_t flags = sec_flags & ~0x00F00000;
             sec2piece[i] = load_section_piece(l, obj, &sec_parser, sec, i);
-            if (obj->time == 41222) {
-                TB_Slice s_name = tb_coff_section_name(sec_parser.parser, sec);
-                printf("A %zu %.*s %p\n", i, (int) s_name.length, s_name.data, sec2piece[i]);
-            }
         }
     }
 

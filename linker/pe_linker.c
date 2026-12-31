@@ -612,6 +612,7 @@ static DynArray(PE_BaseReloc) find_base_relocs(TB_Linker* l) {
     size_t reloc_section_size = 0;
     dyn_array_for(i, l->sections_arr) {
         TB_LinkerSection* section = l->sections_arr[i];
+        cuikperf_region_start("section", NULL);
 
         uint32_t last_page = UINT32_MAX;
         dyn_array_for(j, section->pieces) {
@@ -635,6 +636,7 @@ static DynArray(PE_BaseReloc) find_base_relocs(TB_Linker* l) {
                 }
             }
         }
+        cuikperf_region_end();
     }
 
     uint32_t last_page = UINT32_MAX;

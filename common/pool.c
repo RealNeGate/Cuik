@@ -43,6 +43,7 @@
 #if defined(__linux__) || defined(__APPLE__)
 #include <unistd.h>
 #include <errno.h>
+#include <linux/futex.h>
 #elif defined(_WIN32)
 #include <windows.h>
 #include <process.h>
@@ -98,6 +99,9 @@ typedef struct TPool_Thread {
     struct TPool *pool;
 
     bool nested_wait;
+
+    uint64_t last_broadcast_cnt;
+    uint64_t last_broadcast;
 
     // A pair thread is used to submit async I/O requests to, it's
     // only created whenever that happens because I really only need
@@ -171,13 +175,12 @@ void _tpool_queue_push(TPool *pool, TPool_Queue *queue, tpool_task_proc* fn, int
     ssize_t top                = atomic_load_explicit(&queue->top,    memory_order_acquire);
     TPool_RingBuffer *cur_ring = atomic_load_explicit(&queue->ring,   memory_order_relaxed);
 
-    TPOOL_ATOMIC_FUTEX_INC(pool->tasks_left);
-    TPOOL_ATOMIC_FUTEX_INC(pool->tasks_available);
-
     ssize_t size = bot - top;
     if (size > (cur_ring->size - 1)) {
         // Queue is full
-        cuikperf_region_start("resize", NULL);
+        char buf[32];
+        snprintf(buf, 32, "%zu", size);
+        cuikperf_region_start("resize", buf);
         queue->ring = tpool_ring_grow(queue->ring, bot, top);
         cur_ring = atomic_load_explicit(&queue->ring, memory_order_relaxed);
         cuikperf_region_end();
@@ -187,30 +190,15 @@ void _tpool_queue_push(TPool *pool, TPool_Queue *queue, tpool_task_proc* fn, int
     memcpy(&cur_ring->buffer[bot % cur_ring->size].args, val, val_count * sizeof(void*));
 
     atomic_thread_fence(memory_order_release);
+    TPOOL_ATOMIC_FUTEX_INC(pool->tasks_tail);
     atomic_store_explicit(&queue->bottom, bot + 1, memory_order_relaxed);
 
-    #if 1
     // Only broadcast if there's sleepers, this is probably not the best way to handle ngl
-    uint64_t sleepers = pool->sleeping_tasks;
-    if (sleepers != 0 && atomic_compare_exchange_strong(&pool->sleeping_tasks, &sleepers, 0)) {
-        #if 0
-        // rate limit the broadcast to avoid spending too much time in the OS.
-        // We're gonna do one broadcast every 10us for now.
-        uint64_t now_ticks = cuik_time_in_nanos() / 10000;
-        if (pool->last_broadcast_tick != now_ticks) {
-            pool->last_broadcast_tick = now_ticks;
-
-            cuikperf_region_start("BROADCAST", NULL);
-            futex_broadcast(&pool->tasks_available);
-            cuikperf_region_end();
-        }
-        #endif
-
+    if (pool->sleeping_tasks) {
         cuikperf_region_start("BROADCAST", NULL);
-        futex_broadcast(&pool->tasks_available);
+        futex_broadcast(&pool->tasks_tail);
         cuikperf_region_end();
     }
-    #endif
 }
 
 static int _tpool_queue_take(TPool_Queue *queue, TPool_Task *task) {
@@ -271,6 +259,9 @@ void cuikperf_region_start(const char* label, const char* extra);
 void cuikperf_region_end(void);
 
 // Receive I/O jobs, generate new tasks
+static _Thread_local bool io_waits_in_use;
+static _Thread_local struct futex_waitv io_waits[2];
+
 bool tpool_process_cqes(TPool* pool, TPool_Thread* thread, int wait_res) {
     #ifdef CUIK_USE_URING
     struct io_uring* ring = &thread->io_ring;
@@ -310,6 +301,13 @@ bool tpool_process_cqes(TPool* pool, TPool_Thread* thread, int wait_res) {
             }
 
             nr += io_uring_cqe_nr(cqe);
+
+            void* data = io_uring_cqe_get_data(cqe);
+            if (data == &io_waits) {
+                io_waits_in_use = false;
+                continue;
+            }
+
             if (cqe->res < 0) {
                 printf("error: io_uring_wait_cqe! %s\n", strerror(-cqe->res));
                 abort();
@@ -317,8 +315,8 @@ bool tpool_process_cqes(TPool* pool, TPool_Thread* thread, int wait_res) {
 
             // completions come in out of order, so we track a bitmap
             // rather than a queue like the pread impl.
+            TPool_ReadReq* src = data;
             TPool_ReadReq* req = &reqs[n++];
-            TPool_ReadReq* src = io_uring_cqe_get_data(cqe);
             size_t req_i = src - thread->entries;
             assert(req_i < POOL_IO_DEPTH);
             memcpy(req, src, sizeof(TPool_ReadReq));
@@ -437,10 +435,6 @@ static bool get_task(TPool* pool, TPool_Thread* current_thread, TPool_Task* task
 
     int idx = current_thread->idx;
     for (int i = 1; i < pool->thread_count; i++) {
-        if (!TPOOL_LOAD(pool->tasks_left)) {
-            break;
-        }
-
         idx = (idx + 1) % pool->thread_count;
         TPool_Thread *thread = &pool->threads[idx];
 
@@ -451,8 +445,21 @@ static bool get_task(TPool* pool, TPool_Thread* current_thread, TPool_Task* task
     return false;
 }
 
-static void issue_load(TPool* pool, TPool_Thread* current_thread) {
-    work_start:
+static void invoke_task(TPool* pool, TPool_Thread* current_thread, TPool_Task* task) {
+    uint64_t now = cuik_time_in_nanos();
+    if (now - current_thread->last_broadcast > 100000) {
+        atomic_fetch_add(&pool->tasks_head, current_thread->last_broadcast_cnt);
+        futex_broadcast(&pool->tasks_head);
+
+        current_thread->last_broadcast = now;
+        current_thread->last_broadcast_cnt = 0;
+    }
+
+    task->do_work(pool, task->args);
+    current_thread->last_broadcast_cnt++;
+}
+
+static void issue_load(TPool* pool, TPool_Thread* current_thread, bool main_thread) {
     if (!pool->running) {
         return;
     }
@@ -461,21 +468,19 @@ static void issue_load(TPool* pool, TPool_Thread* current_thread) {
     struct io_uring_cqe* cqe;
     #endif
 
-    int64_t tasks_left = TPOOL_LOAD(pool->tasks_left);
-
     TPool_Task task;
-    size_t old_finished = 0, finished_tasks = 0;
-
     enum { BASE_OVERLOAD = 32 };
 
     uint64_t sq_overload = BASE_OVERLOAD; // (POOL_IO_DEPTH * 2) / 3;
     uint64_t cq_overload = BASE_OVERLOAD;
 
+    int64_t tasks_head = TPOOL_LOAD(pool->tasks_head);
+    int64_t tasks_tail = TPOOL_LOAD(pool->tasks_tail);
+
     // Fill and drain cycles
     bool retry;
     do {
         retry = false;
-        old_finished = finished_tasks;
 
         if (current_thread->has_pair) {
             // Try to submit 64 SQEs in a batch
@@ -485,8 +490,8 @@ static void issue_load(TPool* pool, TPool_Thread* current_thread) {
                 cuikperf_region_start("SQ fill", buf);
                 while (io_uring_sq_ready(&current_thread->io_ring) < sq_overload &&
                        get_task(pool, current_thread, &task, false)) {
-                    task.do_work(pool, task.args);
-                    finished_tasks += 1;
+                    invoke_task(pool, current_thread, &task);
+                    retry = true;
                 }
                 cuikperf_region_end();
             }
@@ -500,13 +505,8 @@ static void issue_load(TPool* pool, TPool_Thread* current_thread) {
 
                 while (io_uring_cq_ready(&current_thread->io_ring) < cq_overload &&
                        get_task(pool, current_thread, &task, true)) {
-                    task.do_work(pool, task.args);
-                    finished_tasks += 1;
-
-                    if (io_uring_sq_ready(&current_thread->io_ring) == 0 &&
-                        io_uring_sq_ready(&current_thread->io_ring) < sq_overload) {
-                        retry = true;
-                    }
+                    invoke_task(pool, current_thread, &task);
+                    retry = true;
                 }
                 cuikperf_region_end();
             }
@@ -517,37 +517,72 @@ static void issue_load(TPool* pool, TPool_Thread* current_thread) {
             cq_overload = sqes < BASE_OVERLOAD ? sqes : BASE_OVERLOAD;
         } else {
             while (!current_thread->has_pair && get_task(pool, current_thread, &task, false)) {
-                task.do_work(pool, task.args);
-                finished_tasks += 1;
+                invoke_task(pool, current_thread, &task);
+                retry = true;
             }
 
             while (!current_thread->has_pair && get_task(pool, current_thread, &task, true)) {
-                task.do_work(pool, task.args);
-                finished_tasks += 1;
+                invoke_task(pool, current_thread, &task);
+                retry = true;
             }
         }
-    } while (old_finished != finished_tasks || retry);
+    } while (retry);
 
-    if (finished_tasks > 0) {
-        tasks_left = atomic_fetch_sub(&pool->tasks_left, finished_tasks) - finished_tasks;
-        assert(tasks_left >= 0);
+    uint64_t now = cuik_time_in_nanos();
+    if (current_thread->last_broadcast_cnt > 0) {
+        tasks_head = atomic_fetch_add(&pool->tasks_head, current_thread->last_broadcast_cnt) + current_thread->last_broadcast_cnt;
+        tasks_tail = TPOOL_LOAD(pool->tasks_tail);
 
-        if (tasks_left == 0) {
-            futex_signal(&pool->tasks_left);
+        current_thread->last_broadcast = now;
+        current_thread->last_broadcast_cnt = 0;
+
+        // printf("%d: SIG? %ld %ld (%ld)\n", tpool_current_thread_idx, tasks_head, tasks_tail, finished_tasks);
+        if (tasks_head == tasks_tail) {
+            cuikperf_region_start("Broadcast", NULL);
+            futex_broadcast(&pool->tasks_head);
+            cuikperf_region_end();
         }
     }
 
-    if (current_thread->has_pair) {
-        struct __kernel_timespec ts;
-        ts.tv_sec  = 0;
-        ts.tv_nsec = 100000;
+    if (current_thread->has_pair && (!main_thread || tasks_head != tasks_tail)) {
+        pool->sleeping_tasks |= 1ull << (tpool_current_thread_idx % 64ull);
 
-        // consume and process all the I/O completion responses
-        int ret = io_uring_wait_cqes(&current_thread->io_ring, &cqe, 1, &ts, NULL);
+        // We've run out of work, we're now waiting for more tasks or I/O.
+        // So we enqueue a futex_wait onto the io_uring and wait for that.
+        struct io_uring_sqe *sqe = NULL;
+        if (!io_waits_in_use) {
+            sqe = io_uring_get_sqe(&current_thread->io_ring);
+            if (sqe != NULL) {
+                io_waits_in_use = true;
+
+                // Wait for head AND tail
+                io_waits[0] = (struct futex_waitv){ tasks_tail, (uint64_t) &pool->tasks_tail, FUTEX2_SIZE_U32 | FUTEX2_PRIVATE };
+                io_waits[1] = (struct futex_waitv){ tasks_head, (uint64_t) &pool->tasks_head, FUTEX2_SIZE_U32 | FUTEX2_PRIVATE };
+                io_uring_prep_futex_waitv(sqe, io_waits, 2, 0);
+                io_uring_sqe_set_data(sqe, io_waits);
+            }
+        }
+
+        // printf("%d: WAIT! %ld %ld\n", tpool_current_thread_idx, tasks_head, tasks_tail);
+
+        char buf[32];
+        snprintf(buf, 32, "%p", sqe);
+        cuikperf_region_start("Wait", buf);
+
+        int ret;
+        if (sqe == NULL) {
+            struct __kernel_timespec ts;
+            ts.tv_sec  = 0;
+            ts.tv_nsec = 100000;
+            ret = io_uring_wait_cqes(&current_thread->io_ring, &cqe, 1, &ts, NULL);
+        } else {
+            ret = io_uring_submit_and_wait(&current_thread->io_ring, 1);
+        }
+
+        cuikperf_region_end();
         tpool_process_cqes(pool, current_thread, ret);
+        pool->sleeping_tasks &= ~(1ull << (tpool_current_thread_idx % 64ull));
     }
-
-    try_submit_io(pool, current_thread, true);
 }
 
 int _tpool_worker(void *ptr) {
@@ -564,17 +599,8 @@ int _tpool_worker(void *ptr) {
     #endif
 
     cuikperf_region_start("Worker", NULL);
-    for (;;) {
-        issue_load(pool, current_thread);
-
-        // if we've done all our work, and there's nothing to steal, go to sleep
-        int32_t state = TPOOL_LOAD(pool->tasks_available);
-        if (!pool->running) { break; }
-
-        // pool->sleeping_tasks |= 1ull << (tpool_current_thread_idx % 64ull);
-        // cuikperf_region_end();
-        // futex_wait(&pool->tasks_available, state);
-        // cuikperf_region_start("Worker", NULL);
+    while (pool->running) {
+        issue_load(pool, current_thread, false);
     }
     cuikperf_region_end();
 
@@ -736,59 +762,16 @@ void tpool_io_forward(TPool *pool, bool hi_prio, tpool_task_proc* fn, int arg_co
 
 void tpool_wait_for_jobs(TPool *pool, Futex* done, Futex* count) {
     TPool_Thread* thread = &pool->threads[tpool_current_thread_idx];
-
-    FutexV c = *count;
-    while (c = *count, *done != c) {
-        FutexV avail = TPOOL_LOAD(pool->tasks_available);
-        issue_load(pool, thread);
-
-        uint64_t rem_tasks = pool->tasks_left;
-
-        c = *count;
-        if (*done == c) {
-            break;
-        }
-
-        // assert(rem_tasks != 0);
-        // futex_wait(&pool->tasks_left, rem_tasks);
+    while (pool->running && *done != *count) {
+        issue_load(pool, thread, true);
     }
 }
 
 void tpool_wait_for_jobs2(TPool *pool, Futex* done, int64_t count) {
     TPool_Thread* thread = &pool->threads[tpool_current_thread_idx];
-    while (*done != count) {
-        FutexV avail = TPOOL_LOAD(pool->tasks_available);
-        issue_load(pool, thread);
-
-        pool->sleeping_tasks |= 1ull << (tpool_current_thread_idx % 64ull);
-        futex_wait(&pool->tasks_available, avail);
+    while (pool->running && *done != count) {
+        issue_load(pool, thread, true);
     }
-}
-
-void tpool_wait(TPool *pool) {
-    TPool_Task task;
-    TPool_Thread *current_thread = &pool->threads[tpool_current_thread_idx];
-
-    __builtin_debugtrap();
-    while (TPOOL_LOAD(pool->tasks_left)) {
-        // if we've got tasks on our queue, run them
-        while (!_tpool_queue_take(&current_thread->queue_lo, &task)) {
-            task.do_work(pool, task.args);
-            TPOOL_ATOMIC_FUTEX_DEC(pool->tasks_left);
-        }
-
-        // is this mem-barriered enough?
-        // This *must* be executed in this order, so the futex wakes immediately
-        // if rem_tasks has changed since we checked last, otherwise the program
-        // will permanently sleep
-        Futex rem_tasks = TPOOL_LOAD(pool->tasks_left);
-        if (!rem_tasks) {
-            break;
-        }
-
-        futex_wait(&pool->tasks_left, rem_tasks);
-    }
-
 }
 
 int tpool_num_threads(TPool *pool) {
@@ -799,9 +782,9 @@ void tpool_init(TPool *pool, int child_thread_count) {
     cuikperf_region_start("tpool_init", NULL);
 
     int thread_count = child_thread_count + 1;
+    *pool = (TPool){ 0 };
     pool->thread_count = thread_count;
     pool->threads = cuik_calloc(pool->thread_count, sizeof(TPool_Thread));
-
     pool->running = true;
 
     // setup the main thread
@@ -832,18 +815,14 @@ void tpool_destroy(TPool *pool) {
         #endif
     }
     for (int i = 1; i < pool->thread_count; i++) {
-        TPOOL_ATOMIC_FUTEX_INC(pool->tasks_available);
-        futex_broadcast(&pool->tasks_available);
+        pool->tasks_tail++;
+        futex_broadcast(&pool->tasks_tail);
         thrd_join(pool->threads[i].thread, NULL);
     }
     for (int i = 0; i < pool->thread_count; i++) {
         tpool_queue_delete(&pool->threads[i].queue_lo);
         printf("STATS %.3f MiB | %zu\n", pool->threads[i].stats_requested_size / (1024.0f * 1024.0f), pool->threads[i].stats_requests);
     }
-
-    /* for (int i = 0; i < 512; i++) {
-    if (histo[i]) printf("%d;%d\n", i, histo[i]);
-    } */
 
     cuik_free(pool->threads);
     cuikperf_region_end();

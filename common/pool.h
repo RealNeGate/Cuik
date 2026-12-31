@@ -36,8 +36,8 @@ struct TPool {
 
     TPool_Atomic uint64_t sleeping_tasks;
 
-    Futex tasks_available;
-    Futex tasks_left;
+    Futex tasks_head;
+    Futex tasks_tail;
 };
 
 extern TPool_Thread_Local int tpool_current_thread_idx;
@@ -45,7 +45,6 @@ extern TPool_Thread_Local int tpool_current_thread_idx;
 void tpool_init(TPool *pool, int child_thread_count);
 void tpool_add_task(TPool *pool, bool hi_prio, tpool_task_proc* fn, void* val);
 void tpool_add_task2(TPool *pool, bool hi_prio, tpool_task_proc* fn, int arg_count, void** args);
-void tpool_wait(TPool *pool);
 void tpool_destroy(TPool *pool);
 
 int tpool_num_threads(TPool *pool);

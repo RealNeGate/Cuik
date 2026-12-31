@@ -287,6 +287,8 @@ struct TB_LinkerSection {
     _Atomic size_t piece_count;
     _Atomic(TB_LinkerSectionPiece*) list;
 
+    _Atomic int sort_job_counter;
+
     // once we finish layouting, it's kinda nice to just
     // operate on the array stuff (mostly just fed to the
     // exporter shit)
