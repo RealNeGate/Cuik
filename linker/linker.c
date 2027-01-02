@@ -480,7 +480,7 @@ bool tb_linker_input_fn(TB_Linker* l, BCache_Job* job, void* arg) {
 
     log_debug("Step '%.*s' (%#"PRIx64")", (int) name.length, (const char*) name.data, obj->offset);
 
-    TB_Slice content = { &obj->file->raw_map[obj->offset], PREFETCH_BLOCK_SIZE };
+    TB_Slice content = { &obj->file->raw_map[obj->offset + obj->skip_header], obj->size };
     char* sp  = tb_linker_local_push();
     bool done = obj->step(l, job, obj, content);
     tb_linker_local_pop(sp);
@@ -713,7 +713,11 @@ static void print_name(TB_Slice name) {
 }
 
 static bool is_symbol_defined(TB_LinkerSymbol* sym) {
-    return sym->tag != TB_LINKER_SYMBOL_UNKNOWN;
+    return sym->tag != TB_LINKER_SYMBOL_UNKNOWN && sym->tag != TB_LINKER_SYMBOL_LAZY;
+}
+
+static bool is_symbol_undefined(TB_LinkerSymbol* sym) {
+    return sym->tag == TB_LINKER_SYMBOL_UNKNOWN || sym->tag == TB_LINKER_SYMBOL_LAZY;
 }
 
 void tb_linker_print_map(TB_Linker* l) {
@@ -1002,7 +1006,7 @@ void tb_linker_complete_appends(TB_Linker* l) {
         // Process input files
         tb_linker_barrier(l);
         // Resolve lazy syms and COMDAT
-        tb_linker_resolve_syms(l);
+        // tb_linker_resolve_syms(l);
 
         log_info("LINKER BARRIER!");
 
@@ -1015,7 +1019,7 @@ void tb_linker_complete_appends(TB_Linker* l) {
             // if "from" is not defined, we used "to". if it's been defined
             // at this point, we don't add the weak link.
             TB_LinkerSymbol* from = tb_linker_find_symbol(l, cmd.from);
-            if (from == NULL || from->tag == TB_LINKER_SYMBOL_UNKNOWN) {
+            if (from == NULL || is_symbol_undefined(from)) {
                 if (from == NULL) {
                     from = tb_linker_import_symbol(l, cmd.from);
                 }
@@ -1275,7 +1279,7 @@ void tb_linker_symbol_weak(TB_Linker* l, TB_LinkerSymbol* sym, TB_LinkerSymbol* 
 
     // there's two symbol types which
     assert(sym->flags & TB_LINKER_SYMBOL_GLOBAL);
-    if (sym->tag == TB_LINKER_SYMBOL_UNKNOWN) {
+    if (is_symbol_undefined(sym)) {
         TB_LinkerSymbol* old = atomic_load_explicit(&sym->weak_alt, memory_order_acquire);
         if (old == NULL && atomic_compare_exchange_strong(&sym->weak_alt, &old, alt)) {
             return;
@@ -1292,6 +1296,7 @@ void tb_linker_symbol_weak(TB_Linker* l, TB_LinkerSymbol* sym, TB_LinkerSymbol* 
 static const char* tag_name(int tag) {
     switch (tag) {
         case TB_LINKER_SYMBOL_UNKNOWN: return "unknown";
+        case TB_LINKER_SYMBOL_LAZY: return "lazy";
         case TB_LINKER_SYMBOL_COMDAT: return "comdat";
         case TB_LINKER_SYMBOL_NORMAL: return "normal";
         case TB_LINKER_SYMBOL_IMPORT: return "import";
@@ -1319,7 +1324,8 @@ static bool tb_linker_symbol_merge(TB_Linker* l, TB_LinkerSymbol* a, TB_LinkerSy
     if (a->tag == b->tag) {
         switch (a->tag) {
             case TB_LINKER_SYMBOL_UNKNOWN:
-            case TB_LINKER_SYMBOL_THUNK: {
+            case TB_LINKER_SYMBOL_THUNK:
+            case TB_LINKER_SYMBOL_LAZY: {
                 // just take the earlier symbol, this might count as a duplicate sym error ngl
                 return false;
             }
@@ -1365,11 +1371,33 @@ static bool tb_linker_symbol_merge(TB_Linker* l, TB_LinkerSymbol* a, TB_LinkerSy
         }
     }
 
+    // if one side is defined, we'll use that.
+    //
+    // keep the old symbol since we've triggered the move by the transition
+    // by keeping the old symbol we guarentee that a symbol which is LAZY or
+    // UNDEF first is never replaced by the respective copy (thus keeping the
+    // logic of assigning a weak sym a lot simpler).
+    if (a->tag == TB_LINKER_SYMBOL_UNKNOWN && b->tag == TB_LINKER_SYMBOL_LAZY) {
+        tb_linker_lazy_resolve(l, b);
+        return true;
+    } else if (a->tag == TB_LINKER_SYMBOL_LAZY && b->tag == TB_LINKER_SYMBOL_UNKNOWN) {
+        tb_linker_lazy_resolve(l, a);
+        return false;
+    }
+
     return a->tag < b->tag;
 }
 
+void dispatch_obj_job(TPool* pool, void** args) {
+    TB_Linker* l    = args[0];
+    BCache_Job* job = args[1];
+
+    TB_LinkerObject* k = job->arg;
+    bcache_start_stream(l, job, k->file, k->offset, k->offset + PREFETCH_BLOCK_SIZE, k->offset + PREFETCH_BLOCK_SIZE);
+}
+
 void tb_linker_lazy_resolve(TB_Linker* l, TB_LinkerSymbol* sym) {
-    #if 0
+    #if 1
     TB_LinkerArchive* lib = sym->lazy.lib;
     uint32_t offset = sym->lazy.offset;
 
@@ -1392,8 +1420,14 @@ void tb_linker_lazy_resolve(TB_Linker* l, TB_LinkerSymbol* sym) {
     }
 
     cuikperf_region_start("lazy resolve", NULL);
-    log_info("Load object file at %d:%zu (for %.*s)", lib->header.file->fd, offset, (int) sym->name.length, sym->name.data);
-    tb_linker_issue_prefetch(obj->linker, obj);
+    {
+        log_info("Load object file at %d:%zu (for %.*s)", lib->header.file->fd, offset, (int) sym->name.length, sym->name.data);
+
+        BCache_Job* job = tb_linker_job_new(l, k->file, tb_linker_input_fn, k, 0);
+        job->no_more_reads = true;
+        void* args[2] = { l, job };
+        tpool_add_task2(l->jobs.pool, false, dispatch_obj_job, 2, args);
+    }
     cuikperf_region_end();
     #endif
 }
@@ -1891,10 +1925,10 @@ bool tb_linker_mark_piece(TB_Linker* l, TB_LinkerSectionPiece* p) {
 
 // returns non-NULL if we marked it
 TB_LinkerSectionPiece* tb_linker_mark_symbol(TB_Linker* l, TB_LinkerSymbol* sym) {
-    if (sym->tag == TB_LINKER_SYMBOL_UNKNOWN) {
+    if (is_symbol_undefined(sym)) {
         static const char IMP_PREFIX[] = "__imp_";
         TB_LinkerSymbol* alt = tb_linker_root_symbol(l, atomic_load_explicit(&sym->weak_alt, memory_order_relaxed));
-        if (alt && alt->tag != TB_LINKER_SYMBOL_UNKNOWN) {
+        if (alt && is_symbol_defined(alt)) {
             // we could make this the leader to path compress
             sym = alt;
         } else {
@@ -2185,13 +2219,13 @@ size_t tb_linker_apply_reloc(TB_Linker* l, TB_LinkerSectionPiece* p, uint8_t* ou
 
         // by this point, we've fully resolved the relocation
         TB_LinkerSymbol* sym = tb_linker_root_symbol(l, rel.target);
-        if (sym->tag == TB_LINKER_SYMBOL_UNKNOWN) {
+        if (is_symbol_undefined(sym)) {
             TB_LinkerSymbol* alt = tb_linker_root_symbol(l, atomic_load_explicit(&sym->weak_alt, memory_order_relaxed));
-            if (alt && alt->tag != TB_LINKER_SYMBOL_UNKNOWN) {
+            if (alt && is_symbol_defined(alt)) {
                 sym = alt;
             }
         }
-        TB_ASSERT(sym && sym->tag != TB_LINKER_SYMBOL_UNKNOWN);
+        TB_ASSERT(sym && is_symbol_defined(sym));
         uint64_t src_rva = section_rva + p->offset + rel.src_offset;
 
         // resolve source location

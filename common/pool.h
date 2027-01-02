@@ -38,6 +38,8 @@ struct TPool {
 
     Futex tasks_head;
     Futex tasks_tail;
+
+    Futex tasks_pre_tail;
 };
 
 extern TPool_Thread_Local int tpool_current_thread_idx;

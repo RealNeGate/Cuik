@@ -26,7 +26,7 @@ static int obj_symbol_cmp(const void* a, const void* b) {
 static void process_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj);
 static bool step_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj, TB_Slice prefetch) {
     BCache_File* file = obj->file;
-    size_t file_header_offset = obj->offset;
+    size_t file_header_offset = obj->offset + obj->skip_header;
 
     // printf("LOAD %.*s (%.3f MiB)\n", (int) obj->name.length, obj->name.data, obj->size / (1024.0 * 1024.0));
 
@@ -137,7 +137,7 @@ static TB_LinkerSectionPiece* load_section_piece(TB_Linker* l, TB_LinkerObject* 
 static TB_LinkerSectionPiece UNKNOWN_LEADER;
 static void process_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj) {
     BCache_File* file = obj->file;
-    size_t file_header_offset = obj->offset;
+    size_t file_header_offset = obj->offset + obj->skip_header;
 
     size_t symbol_size      = obj->is_big ? sizeof(COFF_BigSymbol) : sizeof(COFF_Symbol);
     TB_COFF_Parser parser   = { obj->name, .is_big = obj->is_big };
@@ -185,16 +185,11 @@ static void process_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj
 
                 if (sec->raw_data_size != 0) {
                     uint8_t* curr = &file->raw_map[file_header_offset + sec->raw_data_pos];
-                    dyn_array_put(obj->directives, (TB_LinkerDirective){ file_header_offset + sec->raw_data_pos, sec->raw_data_size });
-
                     #if 0
-                    // Fork out a parallel task
-                    BCache_Job* job = tb_linker_job_new(l, obj->file, pe_linker_parse_directives, curr, sizeof(ParseDirective));
-                    *((ParseDirective*) job->extra) = (ParseDirective){ file_header_offset + sec->raw_data_pos, sec->raw_data_size };
-                    tb_linker_job_read(l, job, file_header_offset + sec->raw_data_pos, sec->raw_data_size, NULL);
-                    // #else
-                    BCache_Job* job = tb_linker_job_new(l, obj->file, defer_read_directives, curr, sizeof(ParseDirective));
-                    *((ParseDirective*) job->extra) = (ParseDirective){ file_header_offset + sec->raw_data_pos, sec->raw_data_size };
+                    dyn_array_put(obj->directives, (TB_LinkerDirective){ file_header_offset + sec->raw_data_pos, sec->raw_data_size });
+                    #else
+                    BCache_Job* job = tb_linker_job_new(l, obj->file, pe_linker_parse_directives, curr, sizeof(TB_LinkerDirective));
+                    *((TB_LinkerDirective*) job->extra) = (TB_LinkerDirective){ file_header_offset + sec->raw_data_pos, sec->raw_data_size };
 
                     void* args[2] = { l, job };
                     tpool_add_task2(l->jobs.pool, true, bcache_job_forward, 2, args);
@@ -239,10 +234,6 @@ static void process_obj_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj
             TB_ASSERT(c > 0);
 
             histo[sym->type]++;
-
-            if (sym->value == 0 && sym->type == TB_OBJECT_SYMBOL_SECTION) {
-                __builtin_debugtrap();
-            }
 
             TB_LinkerSymbol* s = NULL;
             if (sym->section_num > 0) {

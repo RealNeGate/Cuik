@@ -10,7 +10,7 @@ static bool step_imp_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj, T
 }
 
 static void process_imp_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj) {
-    TB_Slice content = { &obj->file->raw_map[obj->offset], obj->size };
+    TB_Slice content = { &obj->file->raw_map[obj->offset + obj->skip_header], obj->size };
 
     COFF_ImportHeader import;
     memcpy(&import, &content.data[0], sizeof(import));

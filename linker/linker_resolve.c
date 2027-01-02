@@ -55,6 +55,7 @@ void tb_linker_resolve_named(TB_Linker* l, const char* name) {
 
 void tb_linker_resolve_syms(TB_Linker* l) {
     cuikperf_region_start("resolve", NULL);
+    // printf("\n\n\n===\n\n");
 
     // reset lifetimes
     NBHS_FOR(e, &l->objects) {

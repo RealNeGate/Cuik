@@ -206,6 +206,37 @@ bool pe_classify_input(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj) {
     // this means we'll need to parse the "archive file header".
     TB_Slice content = { &file->raw_map[obj->offset], PREFETCH_BLOCK_SIZE };
     size_t file_header_offset = obj->offset;
+    if (file_header_offset) {
+        if (obj->size == 0) {
+            TB_LinkerArchive* lib = (TB_LinkerArchive*) obj->parent;
+            COFF_ArchiveMemberHeader* sym = (COFF_ArchiveMemberHeader*) content.data;
+
+            assert(sym->size[0] != 0);
+            obj->size = tb__parse_decimal_int(sizeof(sym->size), sym->size);
+            obj->name = (TB_Slice){ (uint8_t*) sym->name, strchr(sym->name, ' ') - sym->name };
+
+            if (obj->name.data[0] == '/') {
+                // name is actually just an index into the long names table
+                size_t num = tb__parse_decimal_int(obj->name.length - 1, (char*) obj->name.data + 1);
+
+                // TODO(NeGate): unsafe approach to it
+                uint8_t* str = &lib->header.file->raw_map[lib->longnames_base + num];
+                size_t str_len = strlen((char*) str);
+                assert(str_len < 4096);
+
+                obj->name.data = str;
+                obj->name.length = str_len;
+            }
+
+            size_t end = file_header_offset + obj->size;
+            bcache_start_stream(l, job, file, file_header_offset, end, end);
+            return false;
+        }
+
+        obj->skip_header = sizeof(COFF_ArchiveMemberHeader);
+        content.data    += sizeof(COFF_ArchiveMemberHeader);
+        content.length   = obj->size;
+    }
 
     // Classify file from magic numbers
     if (memcmp(content.data, "\0\0\xFF\xFF", 4) == 0) {
@@ -758,7 +789,7 @@ static bool pe_export(TB_Linker* l, const char* file_name) {
     tb_linker_merge_sections(l, tb_linker_find_section(l, ".CRT"), rdata);
     } */
 
-    if (!tb_linker_layout(l)) {
+    if (!tb_linker_layout(l) || 1) {
         cuikperf_region_end();
         return false;
     }

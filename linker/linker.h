@@ -141,6 +141,7 @@ struct TB_LinkerObject {
         size_t size;
 
         int stage;
+        size_t skip_header;
 
         // BigCOFF
         bool is_big;
@@ -168,8 +169,21 @@ struct TB_LinkerArchive {
     TB_LinkerObject header;
 
     size_t member_pos;
-    size_t member_count;
     size_t prefetch_pos;
+    int firstsecond_cnt;
+
+    // Lazy symbol parsing
+    int stage;
+    size_t member_count;
+    uint32_t* members;
+    size_t symbol_count;
+    uint16_t* symbols;
+
+    size_t strtab_pos;
+    size_t symbol_i;
+
+    size_t second_base;
+    size_t second_size;
 
     size_t longnames_base;
     size_t longnames_size;
@@ -300,6 +314,9 @@ static uint64_t tb_linker_section_file_pos(TB_LinkerSection* s) { return s->segm
 
 typedef enum TB_LinkerSymbolTag {
     TB_LINKER_SYMBOL_UNKNOWN = 0,
+
+    // archive symbol
+    TB_LINKER_SYMBOL_LAZY,
 
     // external linkage
     TB_LINKER_SYMBOL_COMDAT,
@@ -583,4 +600,6 @@ void  tb_linker_local_pop(char* savepoint);
 void* tb_linker_alloc_local(size_t size);
 
 TB_Slice tb_linker_get_base_name(TB_Slice name);
+
+void dispatch_obj_job(TPool* pool, void** args);
 

@@ -32,12 +32,82 @@ static size_t ideally_fast_skip16(const char* strtab, int limit, size_t str_head
     return str_head;
 }
 
-void dispatch_obj_job(TPool* pool, void** args) {
-    TB_Linker* l    = args[0];
-    BCache_Job* job = args[1];
+static void add_lazy_sym(TB_Linker* l, TB_LinkerArchive* lib, const char* name, size_t length, size_t offset_index, size_t symbol_i) {
+    #if 0
+    // printf("SYMBOL %zu | %zu | %#x | %s\n", symbol_i, offset_index, lib->members[offset_index], name);
+    printf("SYMBOL %zu | %.*s\n", symbol_i, (int) length, name);
+    #endif
 
-    TB_LinkerObject* k = job->arg;
-    bcache_start_stream(l, job, k->file, k->offset, k->offset + k->size, k->offset + k->size);
+    assert(offset_index < lib->member_count);
+    assert(lib->members[offset_index] < lib->header.file->size);
+    TB_LinkerSymbol* s = tb_linker_moar_mem(sizeof(TB_LinkerSymbol));
+    *s = (TB_LinkerSymbol){
+        .name   = { (const uint8_t*) name, length },
+        .tag    = TB_LINKER_SYMBOL_LAZY,
+        .lazy   = { NULL, lib, lib->members[offset_index] },
+    };
+    s = tb_linker_symbol_insert(l, s, true);
+}
+
+bool tb_linker_scan_lazy(TB_Linker* l, BCache_Job* job, void* arg) {
+    TB_LinkerArchive* lib = arg;
+    BCache_File* file = lib->header.file;
+
+    uint8_t* raw_map = file->raw_map;
+    switch (lib->stage) {
+        // MemberCount: int
+        // Members: u32[...]
+        case 0: {
+            if (lib->second_base + sizeof(uint32_t) > job->wait.head) { return false; }
+            memcpy(&lib->member_count, &raw_map[lib->second_base], sizeof(uint32_t));
+            lib->members = (uint32_t*) &raw_map[lib->second_base + 4];
+
+            lib->stage = 1;
+            job->wait.watchpoint = lib->second_base + 4 + lib->member_count*4 + 4;
+        }
+
+        // SymbolCount: int
+        // Symbols: u16[...]
+        case 1: {
+            size_t pos = lib->second_base + 4 + lib->member_count*4;
+            if (pos + sizeof(uint32_t) > job->wait.head) { return false; }
+            memcpy(&lib->symbol_count, &raw_map[pos], sizeof(uint32_t));
+            lib->symbols = (uint16_t*) &raw_map[pos + 4];
+
+            size_t file_offset = lib->second_base;
+            file_offset += 4 + lib->member_count*4;
+            file_offset += 4 + lib->symbol_count*2;
+            lib->strtab_pos = file_offset;
+
+            lib->stage = 2;
+            job->wait.watchpoint = lib->strtab_pos + 1;
+        }
+
+        // String table
+        case 2: {
+            size_t limit = lib->second_base + lib->second_size;
+            while (lib->strtab_pos < limit && lib->symbol_i < lib->symbol_count) {
+                // Try to read the string, if we don't have a NULL at the end
+                // then we just set a watchpoint and try again.
+                size_t head = smin(job->wait.head, limit);
+                if (lib->strtab_pos >= head) {
+                    return false;
+                }
+
+                size_t next = ideally_fast_skip16((const char*) raw_map, 1, lib->strtab_pos, head);
+                if (next == head && raw_map[next - 1] != 0) {
+                    return false;
+                }
+
+                uint16_t offset_index = lib->symbols[lib->symbol_i] - 1;
+                const char* name = (const char*) &raw_map[lib->strtab_pos];
+                add_lazy_sym(l, lib, name, (next - lib->strtab_pos) - 1, offset_index, lib->symbol_i);
+                lib->symbol_i += 1, lib->strtab_pos = next;
+            }
+        }
+    }
+
+    return true;
 }
 
 // static void process_lib_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj);
@@ -74,7 +144,21 @@ static bool step_lib_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj, T
             continue;
         } else if (memcmp(header->name, "/<XFGHASHMAP>/  ", 16) == 0) {
             // Skip XFGHASHMAP, has something to do with Win11 control flow guards? idk, idc
-        } else if (!is_first_or_second) {
+        } else if (is_first_or_second) {
+            lib->firstsecond_cnt++;
+
+            if (lib->firstsecond_cnt == 2) {
+                size_t base = lib->member_pos + sizeof(COFF_ArchiveMemberHeader);
+                lib->second_base = base;
+                lib->second_size = content_length;
+
+                BCache_Job* job = tb_linker_job_new(l, file, tb_linker_scan_lazy, lib, 0);
+                bcache_start_stream(l, job, file, base, next_member_pos, base + sizeof(uint32_t));
+            }
+        }
+
+        #if 0
+        if (!is_first_or_second) {
             // Load object file
             TB_Slice name = (TB_Slice){ (uint8_t*) header->name, strchr(header->name, ' ') - header->name };
             if (name.data[0] == '/' && (name.data[1] >= '0' && name.data[1] <= '9')) {
@@ -91,7 +175,6 @@ static bool step_lib_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj, T
             // printf("LOAD %.*s @ %zu (%.3f MiB)\n", (int) name.length, name.data, (uint8_t*) header - file->raw_map, content_length / (1024.0 * 1024.0));
             // lib->member_count++;
 
-            #if 1
             // create object file, we don't know the name
             // of it just yet but that'll be filled in soon.
             cuikperf_region_start("insert", NULL);
@@ -109,40 +192,19 @@ static bool step_lib_file(TB_Linker* l, BCache_Job* job, TB_LinkerObject* obj, T
 
             TB_LinkerObject* k = objhs_intern(&l->objects, obj);
             if (k == obj) {
-                #if 1
                 BCache_Job* job = tb_linker_job_new(l, k->file, tb_linker_input_fn, k, 0);
                 job->no_more_reads = true;
                 void* args[2] = { l, job };
                 tpool_add_task2(l->jobs.pool, false, dispatch_obj_job, 2, args);
-                #else
-                dyn_array_put(lib->objects, k);
-                #endif
             } else {
                 tb_linker_free_mem(k, sizeof(TB_LinkerObject));
             }
-            #endif
         }
+        #endif
 
         lib->member_pos = next_member_pos;
         // job->wait.watchpoint = next_member_pos + sizeof(COFF_ArchiveMemberHeader);
         bcache_start_stream(l, job, file, next_member_pos, next_member_pos + sizeof(COFF_ArchiveMemberHeader), next_member_pos + sizeof(COFF_ArchiveMemberHeader));
-    }
-
-    // We've finished loading the last member, push job out
-    if (lib->objects != NULL) {
-        cuikperf_region_start("FILL", NULL);
-        dyn_array_for(i, lib->objects) {
-            TB_LinkerObject* k = lib->objects[i];
-            BCache_Job* job = tb_linker_job_new(l, k->file, tb_linker_input_fn, k, 0);
-            job->no_more_reads = true;
-
-            // bcache_start_stream(l, job, k->file, k->offset, k->offset + k->size, k->offset + k->size);
-
-            void* args[2] = { l, job };
-            tpool_add_task2(l->jobs.pool, false, dispatch_obj_job, 2, args);
-        }
-        dyn_array_destroy(lib->objects);
-        cuikperf_region_end();
     }
 
     // printf("YYY %.*s %zu\n", (int) lib->header.name.length, lib->header.name.data, lib->member_count);
